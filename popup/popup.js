@@ -106,7 +106,7 @@ async function init() {
         const savedGenre = res[STORAGE_KEYS.AI_CURRENT_GENRE];
         if (savedGenre && AI_GENRE_PROFILES[savedGenre]) {
             const p = AI_GENRE_PROFILES[savedGenre];
-            applyAiGenreToUI(p, 0.95, true);
+            applyAiGenreToUI(p, 0.9, true, { syncAudio: false });
         } else {
             updateAiAutoEqBar(true, false);
         }
@@ -133,7 +133,12 @@ async function init() {
                         if (chrome.runtime.lastError) return;
                         if (!currentSettings.enabled || !aiAutoEqToggle?.checked) return;
                         if (statusRes && statusRes.profile) {
-                            applyAiGenreToUI(statusRes.profile, 0.95, statusRes.metaMatched);
+                            applyAiGenreToUI(
+                                statusRes.profile,
+                                statusRes.confidence ?? 0.9,
+                                statusRes.metaMatched,
+                                { syncAudio: false }
+                            );
                         } else if (attempts < 5) {
                             attempts++;
                             setTimeout(queryAiStatus, 350);
@@ -613,7 +618,7 @@ function setupEventListeners() {
             updateAiAutoEqBar(enabled, false);
 
             if (enabled) {
-                // Pass current tab title directly so offscreen classifier detects instantly
+                // Pass current tab title directly so offscreen classifier starts & detects cleanly
                 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
                     const activeTab = tabs && tabs[0];
                     const tabTitle = activeTab?.title || '';
@@ -622,22 +627,24 @@ function setupEventListeners() {
                         target: 'offscreen',
                         enabled: true,
                         title: tabTitle
-                    }, () => { if (chrome.runtime.lastError) {} });
-
-                    if (tabTitle) {
-                        chrome.runtime.sendMessage({
-                            type: 'UPDATE_TAB_TITLE',
-                            target: 'offscreen',
-                            title: tabTitle
-                        }).catch(() => {});
-                    }
-                });
-
-                chrome.runtime.sendMessage({ type: 'GET_AI_STATUS' }, (statusRes) => {
-                    if (chrome.runtime.lastError) return;
-                    if (statusRes && statusRes.profile && aiAutoEqToggle.checked) {
-                        applyAiGenreToUI(statusRes.profile, 0.95, statusRes.metaMatched ?? true);
-                    }
+                    }, () => {
+                        if (chrome.runtime.lastError) return;
+                        if (!aiAutoEqToggle.checked) return;
+                        setTimeout(() => {
+                            if (!aiAutoEqToggle.checked) return;
+                            chrome.runtime.sendMessage({ type: 'GET_AI_STATUS', title: tabTitle }, (statusRes) => {
+                                if (chrome.runtime.lastError) return;
+                                if (statusRes && statusRes.profile && aiAutoEqToggle.checked) {
+                                    applyAiGenreToUI(
+                                        statusRes.profile,
+                                        statusRes.confidence ?? 0.9,
+                                        statusRes.metaMatched ?? false,
+                                        { syncAudio: false }
+                                    );
+                                }
+                            });
+                        }, 300);
+                    });
                 });
             } else {
                 chrome.storage.local.remove([STORAGE_KEYS.AI_CURRENT_GENRE]);
@@ -1091,9 +1098,10 @@ async function applySiteSettings() {
                 applySettings({
                     ...siteSettings,
                     bands: { ...p.bands },
+                    effects: mergeEffectProfiles(siteSettings.effects, p.effects),
                     preset: 'ai-active'
                 });
-                applyAiGenreToUI(p, 0.95, true);
+                applyAiGenreToUI(p, 0.9, true, { syncAudio: false });
                 updateSiteProfileUI();
                 return;
             }
@@ -1196,13 +1204,25 @@ function handleBackgroundMessage(message) {
             break;
         case 'AI_GENRE_DETECTED':
             if (currentSettings.enabled && aiAutoEqToggle?.checked && message.profile) {
-                applyAiGenreToUI(message.profile, message.confidence, message.metaMatched);
+                applyAiGenreToUI(message.profile, message.confidence, message.metaMatched, { syncAudio: false });
             }
             break;
     }
 }
 
-function applyAiGenreToUI(profile, confidence = 0.95, metaMatched = true) {
+function mergeEffectProfiles(baseEffects = {}, overrideEffects = {}) {
+    return {
+        ...DEFAULT_EFFECTS,
+        ...baseEffects,
+        limiter: { ...DEFAULT_EFFECTS.limiter, ...(baseEffects.limiter || {}), ...(overrideEffects.limiter || {}) },
+        spatial: { ...DEFAULT_EFFECTS.spatial, ...(baseEffects.spatial || {}), ...(overrideEffects.spatial || {}) },
+        autoPan: { ...DEFAULT_EFFECTS.autoPan, ...(baseEffects.autoPan || {}), ...(overrideEffects.autoPan || {}) },
+        reverb: { ...DEFAULT_EFFECTS.reverb, ...(baseEffects.reverb || {}), ...(overrideEffects.reverb || {}) },
+        bassEnhancer: { ...DEFAULT_EFFECTS.bassEnhancer, ...(baseEffects.bassEnhancer || {}), ...(overrideEffects.bassEnhancer || {}) }
+    };
+}
+
+function applyAiGenreToUI(profile, confidence = 0.9, metaMatched = false, { syncAudio = true } = {}) {
     if (!profile) return;
     if (!currentSettings.enabled || !aiAutoEqToggle?.checked) {
         // Master Audio is OFF or Auto AI is OFF: do not display or apply active AI Auto-EQ
@@ -1225,14 +1245,17 @@ function applyAiGenreToUI(profile, confidence = 0.95, metaMatched = true) {
         updateEQKnobs();
         dspGraph?.updateBands(currentSettings.bands);
     }
-    if (profile.effects && effectsPanel) {
-        currentSettings.effects = { ...currentSettings.effects, ...profile.effects };
-        effectsPanel.setEffects(currentSettings.effects);
+    if (profile.effects) {
+        currentSettings.effects = mergeEffectProfiles(currentSettings.effects, profile.effects);
+        if (effectsPanel) {
+            effectsPanel.setEffects(currentSettings.effects);
+        }
     }
 
-    // Explicitly sync to audio processor & save to storage so offscreen engine and UI stay 100% in sync
     saveSettings();
-    sendSettingsUpdate();
+    if (syncAudio) {
+        sendSettingsUpdate();
+    }
 }
 
 function updateAiAutoEqBar(enabled, isAudioOff = false) {
@@ -1383,10 +1406,7 @@ async function loadSettings() {
                     ...currentSettings,
                     ...result[STORAGE_KEYS.SETTINGS],
                     enabled: masterEnabled,
-                    effects: {
-                        ...DEFAULT_EFFECTS,
-                        ...(result[STORAGE_KEYS.SETTINGS].effects || {})
-                    }
+                    effects: mergeEffectProfiles(DEFAULT_EFFECTS, result[STORAGE_KEYS.SETTINGS].effects)
                 };
             } else {
                 currentSettings.enabled = masterEnabled;
@@ -1517,7 +1537,7 @@ function updateStatus(isActive) {
             if (aiEnabled) {
                 const savedGenre = res[STORAGE_KEYS.AI_CURRENT_GENRE];
                 if (savedGenre && AI_GENRE_PROFILES[savedGenre]) {
-                    applyAiGenreToUI(AI_GENRE_PROFILES[savedGenre], 0.95, true);
+                    applyAiGenreToUI(AI_GENRE_PROFILES[savedGenre], 0.9, true, { syncAudio: false });
                 } else {
                     updateAiAutoEqBar(true, false);
                 }

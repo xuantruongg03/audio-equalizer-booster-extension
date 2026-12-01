@@ -181,7 +181,9 @@ async function initAudioContext(streamId, tabId, title = '') {
         // (Analyzes clean source audio directly so active EQ filters never cause false detection loops)
         sourceAnalyserNode = audioContext.createAnalyser();
         sourceAnalyserNode.fftSize = 2048;
-        sourceAnalyserNode.smoothingTimeConstant = 0.8;
+        sourceAnalyserNode.minDecibels = -100;
+        sourceAnalyserNode.maxDecibels = -6;
+        sourceAnalyserNode.smoothingTimeConstant = 0.65;
         sourceNode.connect(sourceAnalyserNode);
 
         // Analyser for UI Visualizer (Post-EQ so visualizer displays the final mastered audio spectrum)
@@ -881,10 +883,11 @@ function applyEffects(effects) {
         }
     }
 
-    // Cache
+    // Cache (deep-merge every effect module so partial overrides never drop parameters)
     currentEffects = {
         ...currentEffects,
         ...effects,
+        limiter: { ...currentEffects.limiter, ...effects.limiter },
         spatial: { ...currentEffects.spatial, ...effects.spatial },
         autoPan: { ...currentEffects.autoPan, ...effects.autoPan },
         reverb: { ...currentEffects.reverb, ...effects.reverb },
@@ -929,14 +932,22 @@ function handleAiGenreDetected({ genre, profile, confidence, metaMatched }) {
         applyEffects(profile.effects);
     }
 
-    // 3. Persist current detected genre AND updated bands in storage so popup & session stay in sync
+    // 3. Persist current detected genre AND updated bands/effects in storage so popup & session stay in sync
     try {
         chrome.storage.local.get([STORAGE_KEYS.SETTINGS], (res) => {
             const current = res[STORAGE_KEYS.SETTINGS] || res.settings || {};
             const updated = {
                 ...current,
                 preset: 'ai-active',
-                bands: { ...(profile.bands || {}) }
+                bands: { ...(profile.bands || {}) },
+                effects: {
+                    ...currentEffects,
+                    limiter: { ...currentEffects.limiter },
+                    spatial: { ...currentEffects.spatial },
+                    autoPan: { ...currentEffects.autoPan },
+                    reverb: { ...currentEffects.reverb },
+                    bassEnhancer: { ...currentEffects.bassEnhancer }
+                }
             };
             chrome.storage.local.set({
                 [STORAGE_KEYS.AI_CURRENT_GENRE]: genre,
@@ -1027,7 +1038,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 if (message.title) {
                     autoClassifier.setTabTitle(message.title);
                 }
-                if (enabled && audioContext && audioContext.state === 'running') {
+                if (enabled && audioContext && audioContext.state !== 'closed') {
+                    if (audioContext.state === 'suspended') {
+                        audioContext.resume().catch(() => {});
+                    }
                     autoClassifier.start();
                 } else {
                     autoClassifier.stop();
@@ -1047,7 +1061,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'GET_AI_STATUS': {
-            const isAudioActive = audioContext && audioContext.state === 'running';
+            const isAudioActive = audioContext && audioContext.state !== 'closed';
             if (!isAudioActive || !autoClassifier || !autoClassifier.enabled) {
                 sendResponse({
                     success: true,
@@ -1056,7 +1070,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     currentGenre: null,
                     profile: null,
                     bands: null,
-                    metaMatched: false
+                    confidence: 0,
+                    metaMatched: false,
+                    isMultiGenreMix: false
                 });
                 break;
             }
@@ -1069,7 +1085,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     autoClassifier.setTabTitle(message.title);
                 }
                 if (!autoClassifier.currentGenre) {
-                    autoClassifier.evaluate(true);
+                    autoClassifier.evaluate(false);
                 }
             }
             const currentG = autoClassifier ? autoClassifier.currentGenre : null;
@@ -1077,11 +1093,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             sendResponse({
                 success: true,
                 enabled: autoClassifier ? autoClassifier.enabled : false,
-                audioRunning: true,
+                audioRunning: audioContext ? audioContext.state === 'running' : false,
                 currentGenre: currentG,
                 profile: profile,
                 bands: profile ? profile.bands : null,
-                metaMatched: autoClassifier ? Boolean(autoClassifier.lastMetaMatched) : false
+                confidence: autoClassifier ? (autoClassifier.lastConfidence || 0.85) : 0,
+                metaMatched: autoClassifier ? Boolean(autoClassifier.lastMetaMatched) : false,
+                isMultiGenreMix: autoClassifier ? Boolean(autoClassifier.isMultiGenreMix) : false
             });
             break;
         }

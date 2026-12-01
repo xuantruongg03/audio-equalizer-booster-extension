@@ -1,47 +1,72 @@
 /**
  * Zyno Audio Pro - Hybrid Auto-Genre Classifier (Metadata Context + Calibrated Audio DSP)
- * 
- * Combines real-time Web Audio FFT spectral energy distribution (logarithmic octave bands)
- * and true time-domain RMS intensity with tab title metadata context.
- * Accurately detects:
- * - Drill / 808 Trap
- * - EDM / Vinahouse Remix
- * - Super Bass Boosted
- * - K-Pop & V-Pop (Vocal Clarity)
- * - Acoustic & Ballad
- * - Rock & Heavy Metal
- * - Cinema & Podcast
+ *
+ * Combines volume-invariant Web Audio FFT Band-RMS spectral distribution (Parseval energy via
+ * unclipped getFloatFrequencyData with byte fallback), time-domain RMS envelope dip/transition
+ * detection, and metadata context with multi-genre mix awareness.
  */
 
-import { AI_GENRE_PROFILES, AI_GENRE_KEYWORDS } from '../constant.js';
+import { AI_GENRE_PROFILES, AI_GENRE_KEYWORDS, MULTI_GENRE_KEYWORDS } from '../constant.js';
+
+function clamp01(val) {
+    return val <= 0 ? 0 : val >= 1 ? 1 : val;
+}
+
+function rampUp(val, min, max) {
+    if (max <= min) return val >= max ? 1 : 0;
+    return clamp01((val - min) / (max - min));
+}
+
+function rampDown(val, min, max) {
+    return 1 - rampUp(val, min, max);
+}
+
+function bell(val, center, halfWidth) {
+    if (halfWidth <= 0) return 0;
+    return clamp01(1 - Math.abs(val - center) / halfWidth);
+}
 
 export class AutoGenreClassifier {
     constructor(analyserNode, audioContext, onGenreChanged) {
         this.analyser = analyserNode;
         this.audioCtx = audioContext;
         this.onGenreChanged = onGenreChanged;
-        
+
         this.enabled = false;
         this.currentGenre = null;
         this.currentTabTitle = '';
         this.intervalId = null;
-        this.evalHistory = [];
         this.lastMetaMatched = false;
-        this.silenceTicks = 0;
-        
-        // Track-Level Genre Lock & Temporal Filtering
-        // Solves audio parameter hunting/flapping across song sections (verse vs drop)
+        this.lastConfidence = 0;
+
+        // Track-Level Lock & Transition State
         this.isLocked = false;
         this.emaScores = {};
+        this.fastEmaScores = {};
         this.samplingTicks = 0;
         this.hysteresisCounter = 0;
-        
-        // High-resolution FFT buffer (1024 bins from fftSize=2048)
+        this.lockedDurationTicks = 0;
+
+        // Audio Dip & Silence Re-detection State ("lặn âm để chuyển bài")
+        this.silenceTicks = 0;
+        this.dipTicks = 0;
+        this.inDip = false;
+        this.sustainedRms = 0;
+        this.preDipRms = 0;
+        this.dipMinRms = Infinity;
+        this.transitionedViaDip = false;
+
+        // Metadata analysis cache
+        this.metaInfo = { scores: {}, matchedGenres: [], isMultiGenreMix: false };
+        this.isMultiGenreMix = false;
+
+        // High-resolution FFT buffers (1024 bins from fftSize=2048)
         if (this.analyser && this.analyser.fftSize < 2048) {
             this.analyser.fftSize = 2048;
         }
         const binCount = this.analyser ? this.analyser.frequencyBinCount : 1024;
         this.fftBuffer = new Uint8Array(binCount);
+        this.floatFftBuffer = new Float32Array(binCount);
         this.timeBuffer = new Uint8Array(binCount);
     }
 
@@ -49,16 +74,14 @@ export class AutoGenreClassifier {
         if (this.intervalId) clearInterval(this.intervalId);
         this.enabled = true;
         this.currentGenre = null;
-        this.isLocked = false;
-        this.samplingTicks = 0;
-        this.hysteresisCounter = 0;
-        this.silenceTicks = 0;
-        this.emaScores = {};
-        this.evalHistory = [];
+        this.resetEvaluationState();
+        this.sustainedRms = 0;
+        this.transitionedViaDip = false;
+
         // Reactive evaluation every 250ms
         this.intervalId = setInterval(() => this.evaluate(), 250);
-        setTimeout(() => this.evaluate(true), 40);
-        console.log('[AI Auto-EQ] Hybrid Genre Classifier started (250ms interval with Track-Lock)');
+        setTimeout(() => this.evaluate(false), 120);
+        console.log('[AI Auto-EQ] Hybrid Genre Classifier started (250ms interval with Dip Re-detection)');
     }
 
     stop() {
@@ -67,14 +90,27 @@ export class AutoGenreClassifier {
             clearInterval(this.intervalId);
             this.intervalId = null;
         }
-        this.evalHistory = [];
         this.currentGenre = null;
+        this.lastMetaMatched = false;
+        this.lastConfidence = 0;
+        this.resetEvaluationState();
+        this.sustainedRms = 0;
+        this.transitionedViaDip = false;
+        console.log('[AI Auto-EQ] Hybrid Genre Classifier stopped');
+    }
+
+    resetEvaluationState() {
         this.isLocked = false;
         this.emaScores = {};
+        this.fastEmaScores = {};
         this.samplingTicks = 0;
         this.hysteresisCounter = 0;
+        this.lockedDurationTicks = 0;
         this.silenceTicks = 0;
-        console.log('[AI Auto-EQ] Hybrid Genre Classifier stopped');
+        this.dipTicks = 0;
+        this.inDip = false;
+        this.preDipRms = 0;
+        this.dipMinRms = Infinity;
     }
 
     setTabTitle(title) {
@@ -82,15 +118,16 @@ export class AutoGenreClassifier {
             const cleaned = this.cleanTitle(title);
             if (cleaned && cleaned !== this.currentTabTitle) {
                 this.currentTabTitle = cleaned;
-                // Track changed: Unlock to analyze and lock into the new track's primary genre!
-                this.isLocked = false;
-                this.samplingTicks = 0;
-                this.hysteresisCounter = 0;
-                this.emaScores = {};
-                this.evalHistory = [];
-                console.log('[AI Auto-EQ] New track detected, unlocking for fresh evaluation:', cleaned);
+                this.metaInfo = this.analyzeMetadata(cleaned);
+                this.isMultiGenreMix = this.metaInfo.isMultiGenreMix;
+
+                this.resetEvaluationState();
+                this.sustainedRms = 0;
+                this.transitionedViaDip = false;
+
+                console.log('[AI Auto-EQ] New track detected, unlocking for fresh evaluation:', cleaned, `(MultiMix: ${this.isMultiGenreMix})`);
                 if (this.enabled) {
-                    setTimeout(() => this.evaluate(true), 40);
+                    setTimeout(() => this.evaluate(false), 120);
                 }
             }
         }
@@ -112,7 +149,6 @@ export class AutoGenreClassifier {
             return;
         }
 
-        // Auto-resume suspended audio context so classifier never gets stuck
         if (this.audioCtx.state === 'suspended') {
             this.audioCtx.resume().catch(() => {});
         }
@@ -120,63 +156,136 @@ export class AutoGenreClassifier {
             return;
         }
 
-        // 1. Extract physical time-domain & frequency spectral features
+        // 1. Read time-domain + frequency-domain (prefer unclipped float dBFS when available)
         this.analyser.getByteTimeDomainData(this.timeBuffer);
-        this.analyser.getByteFrequencyData(this.fftBuffer);
-        const f = this.extractAcousticFeatures(this.fftBuffer, this.timeBuffer);
+        const useFloatFft = typeof this.analyser.getFloatFrequencyData === 'function';
+        if (useFloatFft) {
+            this.analyser.getFloatFrequencyData(this.floatFftBuffer);
+        } else {
+            this.analyser.getByteFrequencyData(this.fftBuffer);
+        }
 
-        // Accurate Silence & Low-Level Paused Detection
-        // If RMS volume is below threshold or total spectral energy is near zero:
-        if (f.rms < 0.008 || f.totalBandEnergy < 0.005) {
+        const f = this.extractAcousticFeatures(
+            useFloatFft ? this.floatFftBuffer : this.fftBuffer,
+            this.timeBuffer,
+            useFloatFft
+        );
+
+        // =========================================================================
+        // SILENCE & AUDIO DIP DETECTION ("Lặn âm để chuyển bài")
+        // =========================================================================
+        const isHardSilence = f.rms < 0.008 || f.peakDb <= -88 || f.totalBandEnergy < 0.002;
+        const relativeDipThreshold = Math.max(0.012, this.sustainedRms * 0.34);
+        const isSoftDip = !isHardSilence && this.isLocked && this.lockedDurationTicks >= 4 &&
+            this.sustainedRms >= 0.028 && f.rms < relativeDipThreshold;
+
+        const recoveryThreshold = Math.max(0.022, (this.preDipRms || this.sustainedRms || 0.05) * 0.45);
+        const recoveredFromDip = !isHardSilence && (
+            f.rms >= recoveryThreshold ||
+            (this.dipMinRms < Infinity && f.rms >= Math.max(0.022, this.dipMinRms * 2.1))
+        );
+
+        if (isHardSilence) {
             this.silenceTicks++;
-            // When silence occurs for ~1.5s between tracks, unlock so next track is evaluated fresh!
-            if (this.silenceTicks >= 6) {
+            this.dipTicks++;
+            if (this.dipTicks === 1) {
+                this.preDipRms = this.sustainedRms || f.rms;
+            }
+            this.dipMinRms = Math.min(this.dipMinRms, f.rms);
+
+            if (this.dipTicks >= 2) {
+                this.inDip = true;
+                this.transitionedViaDip = true;
+            }
+            if (this.silenceTicks >= 6 && this.isLocked) {
                 this.isLocked = false;
                 this.samplingTicks = 0;
+                this.hysteresisCounter = 0;
                 this.emaScores = {};
+                this.fastEmaScores = {};
             }
             return;
         }
+
         this.silenceTicks = 0;
+
+        if (isSoftDip || (this.inDip && !recoveredFromDip)) {
+            this.dipTicks++;
+            if (this.dipTicks === 1) {
+                this.preDipRms = this.sustainedRms || f.rms;
+            }
+            this.dipMinRms = Math.min(this.dipMinRms, f.rms);
+
+            if (this.dipTicks >= 2) {
+                this.inDip = true;
+            }
+
+            // Guard: permanent player volume reduction (>3s steady low audio) adapts baseline
+            if (this.dipTicks >= 12 && f.rms >= 0.014) {
+                this.sustainedRms = f.rms;
+                this.inDip = false;
+                this.dipTicks = 0;
+                this.dipMinRms = Infinity;
+            } else {
+                return;
+            }
+        } else if (this.inDip && recoveredFromDip) {
+            console.log(`[AI Auto-EQ] Audio dip recovery detected (pre=${this.preDipRms.toFixed(3)}, min=${this.dipMinRms.toFixed(3)}, now=${f.rms.toFixed(3)}) -> Re-evaluating genre`);
+            this.isLocked = false;
+            this.samplingTicks = 0;
+            this.hysteresisCounter = 0;
+            this.lockedDurationTicks = 0;
+            this.emaScores = {};
+            this.fastEmaScores = {};
+            this.transitionedViaDip = true;
+            this.sustainedRms = f.rms;
+            this.inDip = false;
+            this.dipTicks = 0;
+            this.dipMinRms = Infinity;
+        } else {
+            this.dipTicks = 0;
+            this.dipMinRms = Infinity;
+            if (f.rms >= 0.015) {
+                this.sustainedRms = this.sustainedRms === 0 ? f.rms : (this.sustainedRms * 0.88 + f.rms * 0.12);
+            }
+        }
 
         // 2. Score based on Audio FFT Acoustic Dynamics
         const fftScores = this.scoreFft(f);
 
-        // 3. Score based on Tab Title Metadata Context (with strict word boundaries)
-        const metaScores = this.scoreMetadata(this.currentTabTitle);
-
-        // 4. Hybrid Fusion with Exponential Moving Average (EMA)
-        // Integrates spectral energy over time to eliminate momentary verse vs drop flapping!
-        const allGenres = Object.keys(AI_GENRE_PROFILES);
+        // 3. Metadata Context
+        const metaScores = this.metaInfo.scores || {};
         const hasMetaMatch = Object.values(metaScores).some(s => s > 0);
+        const acousticOnlyMode = this.isMultiGenreMix || this.transitionedViaDip;
+
+        // 4. Hybrid Fusion with Dual EMA
+        const allGenres = Object.keys(AI_GENRE_PROFILES);
 
         for (const genre of allGenres) {
             const metaS = metaScores[genre] || 0;
             const fftS = fftScores[genre] || 0;
 
             let combined;
-            if (hasMetaMatch) {
-                if (metaS > 0) {
-                    // Title matched strong keywords, verified by audio acoustics
-                    combined = (0.76 * metaS) + (0.24 * fftS);
-                } else {
-                    // Penalty when another genre matched the metadata context
-                    combined = fftS * 0.25;
-                }
+            if (acousticOnlyMode) {
+                const tieBreaker = (this.isMultiGenreMix && metaS > 0) ? 0.04 * metaS : 0;
+                combined = Math.min(0.95, fftS + tieBreaker);
+            } else if (hasMetaMatch) {
+                combined = metaS > 0
+                    ? (0.40 * metaS) + (0.60 * fftS)
+                    : (0.65 * fftS);
             } else {
-                // Fallback purely to FFT acoustic profile when metadata has no keyword
-                combined = Math.min(0.85, fftS);
+                combined = Math.min(0.92, fftS);
             }
 
-            // Exponential Moving Average integration (smoothing out momentary verse/drop fluctuations)
-            if (this.emaScores[genre] === undefined) {
-                this.emaScores[genre] = combined;
-            } else {
-                this.emaScores[genre] = this.emaScores[genre] * 0.82 + combined * 0.18;
-            }
+            this.emaScores[genre] = this.emaScores[genre] === undefined
+                ? combined
+                : (this.emaScores[genre] * 0.72 + combined * 0.28);
+
+            this.fastEmaScores[genre] = this.fastEmaScores[genre] === undefined
+                ? combined
+                : (this.fastEmaScores[genre] * 0.55 + combined * 0.45);
         }
 
-        // Find winning candidate genre from smoothed EMA
         let bestGenre = 'kpop_vpop';
         let highestConfidence = -1;
         for (const genre of allGenres) {
@@ -187,31 +296,36 @@ export class AutoGenreClassifier {
             }
         }
 
-        const metaMatched = Boolean(metaScores[bestGenre] > 0);
+        const metaMatched = !acousticOnlyMode && Boolean(metaScores[bestGenre] > 0);
 
         // =========================================================================
-        // CASE A: TRACK NOT YET LOCKED (Acquisition phase: first 0.8 - 1.2s of song)
+        // CASE A: ACQUISITION PHASE
         // =========================================================================
         if (!this.isLocked) {
             this.samplingTicks++;
 
-            // Lock condition: Fast acquisition (<750ms) or immediate on force
-            const canLock = force || (hasMetaMatch ? (metaMatched || this.samplingTicks >= 2) : (this.samplingTicks >= 3));
+            const minTicksRequired = acousticOnlyMode ? 3 : (metaMatched ? 2 : 3);
+            const canLock = this.samplingTicks >= minTicksRequired || (force && this.samplingTicks >= 2);
 
-            if (canLock && highestConfidence >= 0.20) {
+            if (canLock && highestConfidence >= 0.22) {
+                const changed = bestGenre !== this.currentGenre;
                 this.currentGenre = bestGenre;
-                this.isLocked = true; // LOCK THIS TRACK! Prevents flapping across verses/drops!
+                this.isLocked = true;
+                this.lockedDurationTicks = 0;
+                this.hysteresisCounter = 0;
                 this.lastMetaMatched = metaMatched;
+                this.lastConfidence = highestConfidence;
+
                 const profile = AI_GENRE_PROFILES[bestGenre];
+                console.log(`[AI Auto-EQ] Track Locked on: ${profile.name} (Confidence: ${(highestConfidence * 100).toFixed(0)}%, Meta: ${metaMatched}, MixMode: ${acousticOnlyMode})`);
 
-                console.log(`[AI Auto-EQ] Track Locked on: ${profile.name} (Confidence: ${(highestConfidence * 100).toFixed(0)}%, Meta: ${metaMatched})`);
-
-                if (this.enabled && typeof this.onGenreChanged === 'function') {
+                if (changed && this.enabled && typeof this.onGenreChanged === 'function') {
                     this.onGenreChanged({
                         genre: bestGenre,
                         profile,
                         confidence: highestConfidence,
-                        metaMatched
+                        metaMatched,
+                        isMultiGenreMix: this.isMultiGenreMix
                     });
                 }
             }
@@ -219,28 +333,42 @@ export class AutoGenreClassifier {
         }
 
         // =========================================================================
-        // CASE B: TRACK IS ALREADY LOCKED (Stable listening mode)
+        // CASE B: TRACK LOCKED (Stable mode + Continuous mix fallback)
         // =========================================================================
-        // The EQ is rock-solid and NEVER changes during normal song progression.
-        // For long continuous DJ sets / nonstop mixes, require a massive persistent shift (5 seconds straight):
-        const currentScore = this.emaScores[this.currentGenre] || 0;
-        const scoreDifference = highestConfidence - currentScore;
+        this.lockedDurationTicks++;
 
-        if (bestGenre !== this.currentGenre && scoreDifference >= 0.38) {
+        let fastBestGenre = this.currentGenre;
+        let fastBestScore = -1;
+        for (const genre of allGenres) {
+            const s = this.fastEmaScores[genre] || 0;
+            if (s > fastBestScore) {
+                fastBestScore = s;
+                fastBestGenre = genre;
+            }
+        }
+        const fastCurrentScore = this.fastEmaScores[this.currentGenre] || 0;
+        const fastDiff = fastBestScore - fastCurrentScore;
+        const switchThreshold = acousticOnlyMode ? 0.16 : 0.24;
+        const requiredHysteresis = acousticOnlyMode ? 10 : 14;
+
+        if (fastBestGenre !== this.currentGenre && fastDiff >= switchThreshold) {
             this.hysteresisCounter++;
-            if (this.hysteresisCounter >= 20) { // ~5.0 seconds of sustained dominance
-                console.log(`[AI Auto-EQ] Long mix transition detected: switching from ${this.currentGenre} to ${bestGenre}`);
-                this.currentGenre = bestGenre;
+            if (this.hysteresisCounter >= requiredHysteresis) {
+                console.log(`[AI Auto-EQ] Continuous mix shift detected: ${this.currentGenre} -> ${fastBestGenre}`);
+                this.currentGenre = fastBestGenre;
                 this.hysteresisCounter = 0;
-                this.lastMetaMatched = metaMatched;
-                const profile = AI_GENRE_PROFILES[bestGenre];
+                this.lockedDurationTicks = 0;
+                this.lastMetaMatched = !acousticOnlyMode && Boolean(metaScores[fastBestGenre] > 0);
+                this.lastConfidence = fastBestScore;
+                const profile = AI_GENRE_PROFILES[fastBestGenre];
 
                 if (this.enabled && typeof this.onGenreChanged === 'function') {
                     this.onGenreChanged({
-                        genre: bestGenre,
+                        genre: fastBestGenre,
                         profile,
-                        confidence: highestConfidence,
-                        metaMatched
+                        confidence: fastBestScore,
+                        metaMatched: this.lastMetaMatched,
+                        isMultiGenreMix: this.isMultiGenreMix
                     });
                 }
             }
@@ -250,21 +378,19 @@ export class AutoGenreClassifier {
     }
 
     /**
-     * Acoustic Feature Extraction with True RMS & Calibrated Octave Band Energy
-     * 6 Psychoacoustic Bands:
-     * - Sub-Bass: 20 - 65 Hz (808 sub-bass, rumble)
-     * - Bass: 65 - 250 Hz (Kick drum punch, bass guitar)
-     * - Low-Mid: 250 - 600 Hz (Warmth, acoustic guitar body, piano fundamentals)
-     * - Mid: 600 - 2500 Hz (Lead vocals core, dialogue intelligibility)
-     * - Presence: 2500 - 6500 Hz (Vocal breath/air, snare attack, guitar bite)
-     * - Treble: 6500 - 16000 Hz (Hi-hats, cymbals, air, sizzle)
+     * Bin-Count-Invariant & Volume-Invariant Band-RMS Feature Extraction
+     * Integrates linear power across FFT bins per octave band (Parseval RMS) rather than averaging
+     * across wildly unequal bin counts (2 bins subBass vs 341 bins treble).
      */
-    extractAcousticFeatures(byteBuffer, timeBuffer) {
-        const binCount = byteBuffer.length;
+    extractAcousticFeatures(fftData, timeBuffer, isFloatDb = false) {
+        const binCount = fftData.length;
         const sampleRate = (this.audioCtx && this.audioCtx.sampleRate) ? this.audioCtx.sampleRate : 48000;
         const binWidth = sampleRate / (binCount * 2);
+        const minDb = (this.analyser && typeof this.analyser.minDecibels === 'number') ? this.analyser.minDecibels : -100;
+        const maxDb = (this.analyser && typeof this.analyser.maxDecibels === 'number') ? this.analyser.maxDecibels : -30;
+        const dbSpan = Math.max(10, maxDb - minDb);
 
-        // 1. Time-Domain RMS Audio Intensity & Crest Factor (Peak-to-RMS)
+        // 1. Time-Domain RMS Audio Intensity & Crest Factor
         let sumSq = 0;
         let peakAmp = 0;
         const tLen = timeBuffer.length;
@@ -277,47 +403,63 @@ export class AutoGenreClassifier {
         const rms = Math.sqrt(sumSq / tLen);
         const crestFactor = rms > 0.002 ? (peakAmp / rms) : 1.0;
 
-        // 2. Frequency Bands with Psychoacoustic Equal-Loudness Weighting
+        // 2. Find global peak dB across audible bins (20Hz - 14.5kHz) for volume-invariance
+        const minBin = Math.max(1, Math.floor(20 / binWidth));
+        const maxBin = Math.min(binCount - 1, Math.ceil(14500 / binWidth));
+        let peakDb = -120;
+        for (let i = minBin; i <= maxBin; i++) {
+            const db = isFloatDb
+                ? fftData[i]
+                : (minDb + (fftData[i] / 255) * dbSpan);
+            if (Number.isFinite(db) && db > peakDb) {
+                peakDb = db;
+            }
+        }
+
+        // 3. 6 Psychoacoustic Octave Bands using Parseval Band-RMS
         const bands = [
             { name: 'subBass', min: 20, max: 65, center: 45, tilt: 1.0 },
             { name: 'bass', min: 65, max: 250, center: 150, tilt: 1.0 },
             { name: 'lowMid', min: 250, max: 600, center: 400, tilt: 1.05 },
-            { name: 'mid', min: 600, max: 2500, center: 1400, tilt: 1.15 },
-            { name: 'presence', min: 2500, max: 6500, center: 4000, tilt: 1.30 },
-            { name: 'treble', min: 6500, max: 16000, center: 10000, tilt: 1.50 }
+            { name: 'mid', min: 600, max: 2500, center: 1400, tilt: 1.12 },
+            { name: 'presence', min: 2500, max: 6500, center: 4000, tilt: 1.25 },
+            { name: 'treble', min: 6500, max: 14500, center: 9500, tilt: 1.35 }
         ];
 
         const bandEnergies = {};
-        let totalBandEnergy = 0;
+        let totalBandRms = 0;
+        let totalAbsPower = 0;
         let weightedFreq = 0;
+        const gateDb = Math.max(-92, peakDb - 48);
 
         for (const b of bands) {
-            let maxVal = 0;
-            let sumVal = 0;
-            let count = 0;
+            let relPowerSum = 0;
+            let absPowerSum = 0;
 
-            for (let i = 0; i < binCount; i++) {
-                const freq = i * binWidth;
-                if (freq >= b.min && freq < b.max) {
-                    const val = byteBuffer[i];
-                    if (val > maxVal) maxVal = val;
-                    sumVal += val;
-                    count++;
+            if (peakDb > -88) {
+                for (let i = minBin; i <= maxBin; i++) {
+                    const freq = i * binWidth;
+                    if (freq >= b.min && freq < b.max) {
+                        const db = isFloatDb
+                            ? fftData[i]
+                            : (minDb + (fftData[i] / 255) * dbSpan);
+                        if (!Number.isFinite(db) || db < gateDb) continue;
+
+                        relPowerSum += Math.pow(10, Math.max(-48, db - peakDb) / 10);
+                        absPowerSum += Math.pow(10, Math.max(-96, db) / 10);
+                    }
                 }
             }
 
-            const avg = count > 0 ? (sumVal / count) : 0;
-            // Blended peak & average metric: preserves transient punch while measuring sustained energy
-            const blend = avg * 0.40 + maxVal * 0.60;
-            // Subtract noise floor (~10), clamp and apply logarithmic tilt
-            const norm = Math.max(0, (blend - 10) / 245);
-            const energy = Math.pow(norm * b.tilt, 1.4);
-            bandEnergies[b.name] = energy;
-            totalBandEnergy += energy;
-            weightedFreq += b.center * energy;
+            // Band RMS amplitude * subtle psychoacoustic tilt
+            const bandRms = Math.sqrt(relPowerSum) * b.tilt;
+            bandEnergies[b.name] = bandRms;
+            totalBandRms += bandRms;
+            totalAbsPower += absPowerSum;
+            weightedFreq += b.center * bandRms;
         }
 
-        const safeTotal = Math.max(1e-6, totalBandEnergy);
+        const safeTotal = Math.max(1e-6, totalBandRms);
         const ratios = {};
         for (const b of bands) {
             ratios[b.name] = bandEnergies[b.name] / safeTotal;
@@ -326,75 +468,112 @@ export class AutoGenreClassifier {
         return {
             rms,
             crest: crestFactor,
-            totalBandEnergy,
-            centroid: totalBandEnergy > 1e-6 ? (weightedFreq / totalBandEnergy) : 1000,
+            peakDb,
+            totalBandEnergy: Math.sqrt(totalAbsPower),
+            centroid: totalBandRms > 1e-6 ? (weightedFreq / totalBandRms) : 1000,
             ...ratios
         };
     }
 
     /**
-     * Acoustic Heuristic Classifier based on Balanced Spectral Dynamics
+     * Smooth Continuous Acoustic Heuristic Classifier
      */
     scoreFft(f) {
-        const scores = {
-            drill: 0.15,
-            edm_remix: 0.15,
-            bass_boost: 0.10,
-            kpop_vpop: 0.20,
-            acoustic_ballad: 0.15,
-            rock_metal: 0.15,
-            cinema_podcast: 0.10
-        };
-
         const lowEnd = f.subBass + f.bass;
         const vocalMid = f.lowMid + f.mid;
         const highEnd = f.presence + f.treble;
+        const subToBass = f.subBass / Math.max(0.02, f.bass);
+        const midToLowMid = f.mid / Math.max(0.02, f.lowMid);
 
-        // 1. Cinema / Podcast: Pure speech vocal band dominance, minimal sub-bass (< 6%)
-        if (f.subBass < 0.06 && f.mid > 0.30 && f.treble < 0.10) {
-            scores.cinema_podcast += 0.65;
-            if (f.vocalMid > 0.65) scores.cinema_podcast += 0.15;
+        // 1. Cinema / Podcast: Speech core in mid, negligible sub-bass & minimal highs, low bass
+        const cinema_podcast =
+            0.32 * rampUp(f.mid, 0.36, 0.62) +
+            0.22 * rampUp(midToLowMid, 1.30, 2.50) +
+            0.20 * rampDown(lowEnd, 0.08, 0.22) +
+            0.16 * rampDown(f.subBass, 0.015, 0.08) +
+            0.10 * rampDown(f.treble, 0.03, 0.12);
+
+        // 2. Super Bass Boosted: Overwhelming low-end (>54%) and suppressed highs
+        const bass_boost =
+            0.40 * rampUp(lowEnd, 0.50, 0.80) +
+            0.28 * rampDown(highEnd, 0.10, 0.28) +
+            0.18 * rampUp(lowEnd - f.mid, 0.28, 0.60) +
+            0.14 * rampUp(f.subBass, 0.14, 0.36);
+
+        // 3. Drill / 808 Trap: Deep sub-bass exceeding mid-bass + scooped low-mid + crisp hi-hats
+        const drill =
+            0.32 * rampUp(f.subBass, 0.20, 0.45) +
+            0.26 * rampUp(subToBass, 1.15, 2.40) +
+            0.22 * rampUp(highEnd, 0.12, 0.34) +
+            0.20 * rampDown(f.lowMid, 0.03, 0.14);
+
+        // 4. EDM / Vinahouse: Punchy kick bass (65-250Hz) + bright highs + scooped mid/low-mid (V-shape)
+        const edm_remix =
+            0.30 * rampUp(f.bass, 0.16, 0.34) +
+            0.26 * rampUp(highEnd, 0.26, 0.48) +
+            0.18 * rampDown(subToBass, 0.85, 1.45) +
+            0.14 * rampDown(f.mid, 0.16, 0.38) +
+            0.12 * rampUp(f.crest, 2.0, 3.4);
+
+        // 5. Acoustic & Ballad: Warm low-mid & mid chords/vocals, low sub-bass, soft treble
+        const acoustic_ballad =
+            0.32 * rampUp(f.lowMid, 0.18, 0.34) +
+            0.24 * rampUp(vocalMid, 0.48, 0.76) +
+            0.20 * rampDown(f.subBass, 0.03, 0.12) +
+            0.14 * rampDown(f.treble, 0.06, 0.18) +
+            0.10 * rampDown(f.centroid, 1300, 2800);
+
+        // 6. Rock & Heavy Metal: Aggressive mid + presence wall of guitars + solid bass + compressed crest
+        const rock_metal =
+            0.30 * rampUp(f.mid + f.presence, 0.40, 0.66) +
+            0.26 * rampUp(f.presence, 0.20, 0.36) +
+            0.16 * rampUp(f.bass, 0.09, 0.22) +
+            0.14 * rampDown(f.subBass, 0.04, 0.14) +
+            0.14 * rampDown(f.crest, 2.0, 3.2);
+
+        // 7. K-Pop & V-Pop: Clear lead vocal (mid >= bass) + crisp presence + modern pop kick
+        const kpop_vpop =
+            0.28 * rampUp(f.mid, 0.26, 0.44) +
+            0.22 * rampUp(f.presence, 0.14, 0.28) +
+            0.20 * bell(lowEnd, 0.24, 0.15) +
+            0.16 * rampUp(f.mid / Math.max(0.05, f.bass), 1.00, 1.80) +
+            0.14 * rampDown(f.lowMid, 0.08, 0.20);
+
+        return {
+            cinema_podcast: clamp01(cinema_podcast * (f.subBass > 0.12 ? 0.35 : 1)),
+            bass_boost: clamp01(bass_boost * (highEnd > 0.28 ? 0.35 : 1)),
+            drill: clamp01(drill * (f.subBass < 0.14 ? 0.35 : 1)),
+            edm_remix: clamp01(edm_remix * (f.bass < 0.10 ? 0.40 : 1)),
+            acoustic_ballad: clamp01(acoustic_ballad * (f.subBass > 0.15 ? 0.35 : 1)),
+            rock_metal: clamp01(rock_metal * (f.presence < 0.14 ? 0.40 : 1)),
+            kpop_vpop: clamp01(kpop_vpop)
+        };
+    }
+
+    /**
+     * Analyze Metadata Context including Multi-Genre Mix detection
+     */
+    analyzeMetadata(title) {
+        const scores = this.scoreMetadata(title);
+        const matchedGenres = Object.keys(scores).filter(g => scores[g] > 0);
+        const normalized = ' ' + this.normalizeText(title) + ' ';
+
+        let hasMixIndicator = false;
+        for (const kw of MULTI_GENRE_KEYWORDS) {
+            const normKw = this.normalizeText(kw);
+            if (!normKw) continue;
+            const regex = new RegExp(`(?:^|\\s)${this.escapeRegex(normKw)}(?:\\s|$)`, 'i');
+            if (regex.test(normalized)) {
+                hasMixIndicator = true;
+                break;
+            }
         }
 
-        // 2. Super Bass Boosted: Heavy low-end > 52% of total energy, sub-bass high
-        if (lowEnd > 0.52 && highEnd < 0.20) {
-            scores.bass_boost += 0.60;
-            if (f.subBass > 0.25) scores.bass_boost += 0.20;
-        }
-
-        // 3. Drill / 808 Trap: Distinct Sub-Bass dominance (> 25%) exceeding regular bass + scooped low-mids
-        if (f.subBass > 0.24 && f.subBass >= f.bass * 1.10) {
-            scores.drill += 0.50;
-            if (f.lowMid < 0.14) scores.drill += 0.20;
-            if (highEnd > 0.14) scores.drill += 0.15;
-        }
-
-        // 4. EDM / Vinahouse: Huge bass punch (70-250Hz > 20%) + bright presence/treble + high crest factor
-        if (f.bass >= 0.20 && highEnd > 0.24) {
-            scores.edm_remix += 0.45;
-            if (f.crest > 3.0) scores.edm_remix += 0.20;
-            if (lowEnd > 0.38) scores.edm_remix += 0.15;
-        }
-
-        // 5. Acoustic / Ballad: Warm low-mids + vocals, low sub-bass (< 12%), smooth dynamics
-        if (f.lowMid > 0.20 && vocalMid > 0.45 && f.subBass < 0.12) {
-            scores.acoustic_ballad += 0.55;
-            if (f.crest < 3.0) scores.acoustic_ballad += 0.20;
-        }
-
-        // 6. Rock & Heavy Metal: Aggressive distorted mids & presence, solid rhythm section
-        if (f.presence >= 0.20 && (f.mid + f.presence) >= 0.40 && f.bass > 0.12) {
-            scores.rock_metal += 0.50;
-            if (f.centroid > 1200) scores.rock_metal += 0.15;
-        }
-
-        // 7. K-Pop / V-Pop: Vocal dominance (600-2500Hz) + crisp presence + modern balance
-        if (f.mid >= 0.20 && f.presence >= 0.18 && lowEnd > 0.20) {
-            scores.kpop_vpop += 0.45;
-            if (f.centroid >= 1000 && f.centroid <= 3500) scores.kpop_vpop += 0.15;
-        }
-
-        return scores;
+        return {
+            scores,
+            matchedGenres,
+            isMultiGenreMix: hasMixIndicator || matchedGenres.length >= 2
+        };
     }
 
     /**
@@ -410,11 +589,10 @@ export class AutoGenreClassifier {
             for (const kw of keywords) {
                 const normKw = this.normalizeText(kw);
                 if (!normKw) continue;
-                // Strict regex word boundaries: matches standalone word/phrase only!
                 const regex = new RegExp(`(?:^|\\s)${this.escapeRegex(normKw)}(?:\\s|$)`, 'i');
                 if (regex.test(normalized)) {
                     scores[genre] = (scores[genre] || 0) + 0.90;
-                    break; // Strong match found for this genre
+                    break;
                 }
             }
             if (scores[genre]) {
@@ -432,7 +610,7 @@ export class AutoGenreClassifier {
             .replace(/đ/g, 'd')
             .replace(/Đ/g, 'd')
             .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '') // remove Vietnamese diacritics
+            .replace(/[\u0300-\u036f]/g, '')
             .replace(/[^\w\s]/g, ' ')
             .replace(/\s+/g, ' ')
             .trim();

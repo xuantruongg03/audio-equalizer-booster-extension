@@ -361,30 +361,47 @@ export function createEffectsPanel(currentEffects, onChange) {
 
     // Methods
     panel.getEffects = () => effects;
-    panel.setEffects = (newEffects) => {
-        Object.assign(effects, newEffects);
-        limiterToggle.checked = effects.limiter?.enabled || false;
-        spatialToggle.checked = effects.spatial?.enabled || false;
-        autoPanToggle.checked = effects.autoPan?.enabled || false;
-        spatialWidth.value = effects.spatial?.width || 50;
-        autoPanVisual.classList.toggle('animating', effects.autoPan?.enabled || false);
+    panel.setEffects = (newEffects = {}) => {
+        // Deep-merge per effect module so partial updates preserve sibling properties
+        effects.limiter = { ...DEFAULT_EFFECTS.limiter, ...effects.limiter, ...(newEffects.limiter || {}) };
+        effects.spatial = { ...DEFAULT_EFFECTS.spatial, ...effects.spatial, ...(newEffects.spatial || {}) };
+        effects.autoPan = { ...DEFAULT_EFFECTS.autoPan, ...effects.autoPan, ...(newEffects.autoPan || {}) };
+        effects.reverb = { ...DEFAULT_EFFECTS.reverb, ...effects.reverb, ...(newEffects.reverb || {}) };
+        effects.bassEnhancer = { ...DEFAULT_EFFECTS.bassEnhancer, ...effects.bassEnhancer, ...(newEffects.bassEnhancer || {}) };
 
-        if (effects.reverb) {
-            reverbToggle.checked = effects.reverb.enabled || false;
-            reverbMix.value = effects.reverb.mix || 25;
-            panel.querySelector('#reverbMixValue').textContent = `${effects.reverb.mix || 25}%`;
-            panel.querySelectorAll('.reverb-type-btn').forEach(b => {
-                b.classList.toggle('active', b.dataset.reverb === effects.reverb.type);
-            });
-        }
+        limiterToggle.checked = !!effects.limiter.enabled;
+        const matchedLimiterKey = Object.entries(LIMITER_PRESETS).find(([_, p]) =>
+            p.settings.enabled === effects.limiter.enabled && p.settings.threshold === effects.limiter.threshold
+        )?.[0];
+        if (matchedLimiterKey) limiterPreset.value = matchedLimiterKey;
 
-        if (effects.bassEnhancer) {
-            bassEnhancerToggle.checked = effects.bassEnhancer.enabled || false;
-            bassAmount.value = effects.bassEnhancer.amount || 40;
-            bassFreq.value = effects.bassEnhancer.freq || 90;
-            panel.querySelector('#bassAmountValue').textContent = `${effects.bassEnhancer.amount || 40}%`;
-            panel.querySelector('#bassFreqValue').textContent = `${effects.bassEnhancer.freq || 90} Hz`;
-        }
+        spatialToggle.checked = !!effects.spatial.enabled;
+        spatialWidth.value = effects.spatial.width ?? 50;
+        panel.querySelector('#spatialWidthValue').textContent = `${effects.spatial.width ?? 50}%`;
+        panel.querySelectorAll('.spatial-mode-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.mode === effects.spatial.mode);
+        });
+
+        autoPanToggle.checked = !!effects.autoPan.enabled;
+        autoPanVisual.classList.toggle('animating', !!effects.autoPan.enabled);
+        const panDur = PAN_SPEEDS[effects.autoPan.speed]?.duration || 2000;
+        autoPanVisual.style.setProperty('--pan-duration', `${panDur}ms`);
+        panel.querySelectorAll('.speed-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.speed === effects.autoPan.speed);
+        });
+
+        reverbToggle.checked = !!effects.reverb.enabled;
+        reverbMix.value = effects.reverb.mix ?? 25;
+        panel.querySelector('#reverbMixValue').textContent = `${effects.reverb.mix ?? 25}%`;
+        panel.querySelectorAll('.reverb-type-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.reverb === effects.reverb.type);
+        });
+
+        bassEnhancerToggle.checked = !!effects.bassEnhancer.enabled;
+        bassAmount.value = effects.bassEnhancer.amount ?? 40;
+        bassFreq.value = effects.bassEnhancer.freq ?? 90;
+        panel.querySelector('#bassAmountValue').textContent = `${effects.bassEnhancer.amount ?? 40}%`;
+        panel.querySelector('#bassFreqValue').textContent = `${effects.bassEnhancer.freq ?? 90} Hz`;
     };
 
     return panel;

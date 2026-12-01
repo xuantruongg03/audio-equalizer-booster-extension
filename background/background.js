@@ -240,7 +240,16 @@ async function startCapture(tabId) {
                 if (isAiActive && aiGenre && AI_GENRE_PROFILES[aiGenre]) {
                     finalSettings.bands = { ...AI_GENRE_PROFILES[aiGenre].bands };
                     if (AI_GENRE_PROFILES[aiGenre].effects) {
-                        finalSettings.effects = { ...finalSettings.effects, ...AI_GENRE_PROFILES[aiGenre].effects };
+                        const baseFx = finalSettings.effects || {};
+                        const aiFx = AI_GENRE_PROFILES[aiGenre].effects;
+                        finalSettings.effects = {
+                            ...baseFx,
+                            limiter: { ...(baseFx.limiter || {}), ...(aiFx.limiter || {}) },
+                            spatial: { ...(baseFx.spatial || {}), ...(aiFx.spatial || {}) },
+                            autoPan: { ...(baseFx.autoPan || {}), ...(aiFx.autoPan || {}) },
+                            reverb: { ...(baseFx.reverb || {}), ...(aiFx.reverb || {}) },
+                            bassEnhancer: { ...(baseFx.bassEnhancer || {}), ...(aiFx.bassEnhancer || {}) }
+                        };
                     }
                 } else if (!isAiActive && domain && result.siteSettings && result.siteSettings[domain] && result.siteSettingsConfig?.autoApply !== false) {
                     finalSettings = { ...finalSettings, ...result.siteSettings[domain] };
@@ -406,7 +415,8 @@ async function handleMessage(message, sender, sendResponse) {
                 if (isCapturing && await hasOffscreenDocument()) {
                     chrome.runtime.sendMessage({
                         type: 'GET_AI_STATUS',
-                        target: 'offscreen'
+                        target: 'offscreen',
+                        title: message.title
                     }, (response) => {
                         if (chrome.runtime.lastError) {
                             sendResponse({ success: false, enabled: false, profile: null });
@@ -532,7 +542,16 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
                 if (isAiActive && aiCurrentGenre && AI_GENRE_PROFILES[aiCurrentGenre]) {
                     bandsToApply = { ...AI_GENRE_PROFILES[aiCurrentGenre].bands };
                     if (AI_GENRE_PROFILES[aiCurrentGenre].effects) {
-                        effectsToApply = { ...effectsToApply, ...AI_GENRE_PROFILES[aiCurrentGenre].effects };
+                        const baseFx = effectsToApply || {};
+                        const aiFx = AI_GENRE_PROFILES[aiCurrentGenre].effects;
+                        effectsToApply = {
+                            ...baseFx,
+                            limiter: { ...(baseFx.limiter || {}), ...(aiFx.limiter || {}) },
+                            spatial: { ...(baseFx.spatial || {}), ...(aiFx.spatial || {}) },
+                            autoPan: { ...(baseFx.autoPan || {}), ...(aiFx.autoPan || {}) },
+                            reverb: { ...(baseFx.reverb || {}), ...(aiFx.reverb || {}) },
+                            bassEnhancer: { ...(baseFx.bassEnhancer || {}), ...(aiFx.bassEnhancer || {}) }
+                        };
                     }
                 }
 

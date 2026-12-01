@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>Zyno Audio Equalizer Pro — Live Web Audio & Genre Classifier Testbed</title>
+  <link rel="icon" href="/icons/icon32.png" type="image/png">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070d1a;
+      --panel: #0f172a;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #00f0dc;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; color: var(--cyan); }
+    p.sub { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 486px;
+      gap: 18px;
+      align-items: start;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: 0;
+      padding: 9px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { filter: brightness(1.1); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: #334155; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 240px;
+      background: #020617;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .status-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .metric {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+    }
+    .metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    .metric .val { font-size: 15px; font-weight: 700; margin-top: 4px; color: var(--cyan); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      margin-bottom: 14px;
+    }
+    th, td {
+      border-bottom: 1px solid var(--border);
+      padding: 8px 6px;
+      text-align: left;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .badge.pass { background: rgba(34, 197, 94, 0.18); color: var(--green); }
+    .badge.fail { background: rgba(239, 68, 68, 0.18); color: var(--red); }
+    .badge.wait { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+    .log-box {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      height: 220px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+    .summary-banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-weight: 700;
+      margin-bottom: 12px;
+      background: #1e293b;
+    }
+    .summary-banner.pass { background: rgba(34, 197, 94, 0.2); color: var(--green); border: 1px solid rgba(34, 197, 94, 0.4); }
+    .summary-banner.fail { background: rgba(239, 68, 68, 0.2); color: var(--red); border: 1px solid rgba(239, 68, 68, 0.4); }
+    iframe {
+      width: 100%;
+      height: 640px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #090e1a;
+    }
+    .manual-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .manual-btns button { padding: 6px 10px; font-size: 12px; background: #1e293b; }
+  </style>
+</head>
+<body>
+  <h1>Zyno Audio Pro — Real Web Audio & Auto-Genre Mix Testbed</h1>
+  <p class="sub">Chạy trên Chrome thật với Web Audio API (48kHz, AnalyserNode fftSize=2048), kiểm thử chuyển thể loại sau khi lặn âm (audio dip) và đồng bộ giao diện Popup.</p>
+
+  <div class="grid">
+    <div class="card">
+      <div class="controls">
+        <button id="runSuiteBtn">Run Multi-Genre Mix Test</button>
+        <button id="stopBtn" class="secondary">Stop Audio</button>
+        <label style="font-size:12px; color:#94a3b8; display:flex; align-items:center; gap:4px;">
+          <input type="checkbox" id="muteMonitor" checked aria-label="Mute speaker output"> Mute speaker out
+        </label>
+        <input type="text" id="tabTitleInput" aria-label="Simulated Tab Title" value="Liên Khúc Tổng Hợp Nhiều Thể Loại - Mashup Ballad x Remix x Drill x Rock - YouTube">
+      </div>
+
+      <div class="manual-btns">
+        <button data-play="acoustic_ballad">Acoustic</button>
+        <button data-play="edm_remix">EDM</button>
+        <button data-play="drill">Drill 808</button>
+        <button data-play="rock_metal">Rock/Metal</button>
+        <button data-play="cinema_podcast">Podcast</button>
+        <button data-play="kpop_vpop">K-Pop/V-Pop</button>
+        <button data-play="bass_boost">Super Bass</button>
+        <button data-play="dip">Lặn âm (Soft Dip)</button>
+      </div>
+
+      <div id="summaryBanner" class="summary-banner">Chưa chạy test — Nhấn "Run Multi-Genre Mix Test" để bắt đầu</div>
+
+      <div class="status-strip">
+        <div class="metric">
+          <div class="label">Detected Genre</div>
+          <div class="val" id="detectedGenreVal">-</div>
+        </div>
+        <div class="metric">
+          <div class="label">RMS / Lock State</div>
+          <div class="val" id="rmsLockVal">-</div>
+        </div>
+        <div class="metric">
+          <div class="label">Current Step</div>
+          <div class="val" id="currentStepVal">Idle</div>
+        </div>
+        <div class="metric">
+          <div class="label">Popup Errors</div>
+          <div class="val" id="popupErrorsVal">0</div>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Kịch bản / Pha nhạc</th>
+            <th>Expected</th>
+            <th>Detected</th>
+            <th>Status</th>
+            <th>Ghi chú</th>
+          </tr>
+        </thead>
+        <tbody id="resultsBody"></tbody>
+      </table>
+
+      <div class="log-box" id="logBox"></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong style="font-size:13px;">Popup UI Live Harness</strong>
+        <button id="testPopupUiBtn" class="secondary" style="padding:5px 10px; font-size:12px;">Test Popup Interactions</button>
+      </div>
+      <iframe id="popupFrame" src="/popup/popup.html?testHarness=1"></iframe>
+      <div id="popupUiResult" style="margin-top:8px; font-size:12px; color:#94a3b8;">Popup harness ready</div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { AutoGenreClassifier } from '/offscreen/autoGenreClassifier.js';
+    import { AI_GENRE_PROFILES } from '/constant.js';
+
+    const logBox = document.getElementById('logBox');
+    const resultsBody = document.getElementById('resultsBody');
+    const summaryBanner = document.getElementById('summaryBanner');
+    const detectedGenreVal = document.getElementById('detectedGenreVal');
+    const rmsLockVal = document.getElementById('rmsLockVal');
+    const currentStepVal = document.getElementById('currentStepVal');
+    const popupErrorsVal = document.getElementById('popupErrorsVal');
+    const tabTitleInput = document.getElementById('tabTitleInput');
+    const muteMonitor = document.getElementById('muteMonitor');
+    const runSuiteBtn = document.getElementById('runSuiteBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const popupFrame = document.getElementById('popupFrame');
+    const testPopupUiBtn = document.getElementById('testPopupUiBtn');
+    const popupUiResult = document.getElementById('popupUiResult');
+
+    let audioCtx = null;
+    let analyser = null;
+    let synthOut = null;
+    let monitorGain = null;
+    let classifier = null;
+    let activeTimers = [];
+    let activeNodes = [];
+    let currentEffects = {
+      limiter: { enabled: true, threshold: -6 },
+      spatial: { enabled: false, mode: 'wide', width: 50 },
+      autoPan: { enabled: false, speed: 'medium' },
+      reverb: { enabled: false, type: 'hall', mix: 25 },
+      bassEnhancer: { enabled: false, amount: 40, freq: 90 }
+    };
+    let lastDetectedResult = null;
+    let abActive = false;
+    let isRunningSuite = false;
+
+    function log(msg) {
+      const time = new Date().toISOString().slice(11, 23);
+      const line = document.createElement('div');
+      line.textContent = `[${time}] ${msg}`;
+      logBox.appendChild(line);
+      logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    // Bridge for popup iframe
+    let popupErrorCount = 0;
+    popupFrame.addEventListener('load', () => {
+      try {
+        popupFrame.contentWindow.addEventListener('error', (e) => {
+          popupErrorCount++;
+          popupErrorsVal.textContent = String(popupErrorCount);
+          log(`Popup error: ${e.message}`);
+        });
+      } catch (e) {}
+    });
+
+    window.__zynoTestBridge = {
+      getTabTitle: () => tabTitleInput.value,
+      onStorageSet: () => {},
+      handleMessage(msg, storageData) {
+        if (!msg) return { success: true };
+        switch (msg.type) {
+          case 'GET_STATUS':
+            return {
+              isActive: !!storageData.masterEnabled,
+              masterEnabled: !!storageData.masterEnabled,
+              tabId: 1,
+              activeTabId: 1,
+              isCurrentTabCaptured: true
+            };
+          case 'START_AUDIO_CAPTURE':
+            storageData.masterEnabled = true;
+            return { success: true, tabId: 1 };
+          case 'STOP_AUDIO_CAPTURE':
+            storageData.masterEnabled = false;
+            return { success: true };
+          case 'TOGGLE_AB_COMPARE':
+            abActive = !abActive;
+            return { success: true, abActive };
+          case 'GET_ANALYSER_DATA':
+            if (analyser && audioCtx && audioCtx.state === 'running') {
+              const freq = new Uint8Array(analyser.frequencyBinCount);
+              const time = new Uint8Array(analyser.frequencyBinCount);
+              analyser.getByteFrequencyData(freq);
+              analyser.getByteTimeDomainData(time);
+              return { success: true, data: Array.from(freq), freqData: Array.from(freq), timeData: Array.from(time) };
+            }
+            return { success: false };
+          case 'SET_AI_AUTO_EQ':
+            storageData.aiAutoEqEnabled = !!msg.enabled;
+            if (classifier) {
+              if (msg.title) classifier.setTabTitle(msg.title);
+              if (msg.enabled) classifier.start();
+              else classifier.stop();
+            }
+            return { success: true, enabled: !!msg.enabled };
+          case 'UPDATE_TAB_TITLE':
+            if (classifier && msg.title) classifier.setTabTitle(msg.title);
+            return { success: true };
+          case 'GET_AI_STATUS':
+            return {
+              success: true,
+              enabled: classifier ? classifier.enabled : !!storageData.aiAutoEqEnabled,
+              audioRunning: !!(audioCtx && audioCtx.state === 'running'),
+              currentGenre: classifier ? classifier.currentGenre : null,
+              profile: (classifier && classifier.currentGenre) ? AI_GENRE_PROFILES[classifier.currentGenre] : null,
+              confidence: lastDetectedResult?.confidence ?? 0.9,
+              metaMatched: classifier ? Boolean(classifier.lastMetaMatched) : false
+            };
+          case 'UPDATE_EFFECTS':
+            if (msg.effects) currentEffects = { ...currentEffects, ...msg.effects };
+            return { success: true };
+          default:
+            return { success: true };
+        }
+      }
+    };
+
+    function broadcastToPopup(payload) {
+      try {
+        popupFrame.contentWindow.postMessage({ __zynoTestMsg: true, payload }, '*');
+      } catch (e) {}
+    }
+
+    function clearSynth() {
+      for (const t of activeTimers) clearInterval(t);
+      activeTimers = [];
+      for (const n of activeNodes) {
+        try { n.stop?.(); } catch {}
+        try { n.disconnect?.(); } catch {}
+      }
+      activeNodes = [];
+    }
+
+    async function ensureAudioEngine() {
+      if (!audioCtx) {
+        audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' });
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.72;
+
+        synthOut = audioCtx.createGain();
+        synthOut.gain.value = 1.0;
+
+        monitorGain = audioCtx.createGain();
+        monitorGain.gain.value = muteMonitor.checked ? 0.0 : 0.08;
+
+        synthOut.connect(analyser);
+        analyser.connect(monitorGain);
+        monitorGain.connect(audioCtx.destination);
+
+        classifier = new AutoGenreClassifier(analyser, audioCtx, (res) => {
+          lastDetectedResult = res;
+          detectedGenreVal.textContent = `${res.profile.name} (${Math.round((res.confidence || 0) * 100)}%)`;
+          log(`EVENT AI_GENRE_DETECTED => ${res.genre} (${res.profile.name}), conf=${(res.confidence * 100).toFixed(0)}%, meta=${res.metaMatched}`);
+          broadcastToPopup({
+            type: 'AI_GENRE_DETECTED',
+            genre: res.genre,
+            profile: res.profile,
+            confidence: res.confidence,
+            metaMatched: res.metaMatched
+          });
+        });
+      }
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+      monitorGain.gain.value = muteMonitor.checked ? 0.0 : 0.08;
+    }
+
+    muteMonitor.addEventListener('change', () => {
+      if (monitorGain && audioCtx) {
+        monitorGain.gain.setValueAtTime(muteMonitor.checked ? 0.0 : 0.08, audioCtx.currentTime);
+      }
+    });
+
+    function createNoiseBuffer(seconds = 2) {
+      const length = Math.floor(audioCtx.sampleRate * seconds);
+      const buffer = audioCtx.createBuffer(1, length, audioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < length; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      return buffer;
+    }
+
+    function playOsc(type, freq, gainVal, dest = synthOut) {
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.value = freq;
+      g.gain.value = gainVal;
+      osc.connect(g);
+      g.connect(dest);
+      osc.start();
+      activeNodes.push(osc, g);
+      return { osc, gain: g };
+    }
+
+    function playFilteredNoise(filterType, freq, q, gainVal, dest = synthOut) {
+      const src = audioCtx.createBufferSource();
+      src.buffer = createNoiseBuffer(2);
+      src.loop = true;
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = filterType;
+      filter.frequency.value = freq;
+      filter.Q.value = q;
+      const g = audioCtx.createGain();
+      g.gain.value = gainVal;
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(dest);
+      src.start();
+      activeNodes.push(src, filter, g);
+      return { src, filter, gain: g };
+    }
+
+    // Realistic Web Audio synthesizers per genre
+    function startGenreSynth(genre) {
+      clearSynth();
+      synthOut.gain.setValueAtTime(1.0, audioCtx.currentTime);
+
+      if (genre === 'acoustic_ballad') {
+        // Warm acoustic guitar / piano chords (220Hz - 1.2kHz), no sub-bass
+        playOsc('triangle', 220, 0.22);
+        playOsc('triangle', 330, 0.22);
+        playOsc('sine', 440, 0.20);
+        playOsc('triangle', 660, 0.16);
+        playOsc('sine', 990, 0.12);
+        playOsc('sine', 1320, 0.08);
+      } else if (genre === 'edm_remix') {
+        // 4-on-the-floor punchy kick (75-120Hz) + bright supersaw lead + crisp hi-hats
+        const kickOsc = audioCtx.createOscillator();
+        const kickGain = audioCtx.createGain();
+        kickOsc.type = 'sine';
+        kickOsc.frequency.value = 95;
+        kickGain.gain.value = 0.02;
+        kickOsc.connect(kickGain);
+        kickGain.connect(synthOut);
+        kickOsc.start();
+        activeNodes.push(kickOsc, kickGain);
+
+        const triggerKick = () => {
+          const t = audioCtx.currentTime;
+          kickOsc.frequency.cancelScheduledValues(t);
+          kickOsc.frequency.setValueAtTime(145, t);
+          kickOsc.frequency.exponentialRampToValueAtTime(68, t + 0.12);
+          kickGain.gain.cancelScheduledValues(t);
+          kickGain.gain.setValueAtTime(0.65, t);
+          kickGain.gain.exponentialRampToValueAtTime(0.05, t + 0.22);
+        };
+        triggerKick();
+        activeTimers.push(setInterval(triggerKick, 440));
+
+        // Bright synth + hi-hats
+        playOsc('sawtooth', 3200, 0.18);
+        playOsc('sawtooth', 4800, 0.15);
+        playFilteredNoise('highpass', 7200, 0.8, 0.35);
+      } else if (genre === 'drill') {
+        // Deep 808 sub-bass (45Hz) + sharp hi-hat rolls (9kHz) + scooped low-mid
+        const subOsc = audioCtx.createOscillator();
+        const subGain = audioCtx.createGain();
+        subOsc.type = 'sine';
+        subOsc.frequency.value = 46;
+        subGain.gain.value = 0.55;
+        subOsc.connect(subGain);
+        subGain.connect(synthOut);
+        subOsc.start();
+        activeNodes.push(subOsc, subGain);
+
+        const trigger808 = () => {
+          const t = audioCtx.currentTime;
+          subOsc.frequency.setValueAtTime(52, t);
+          subOsc.frequency.linearRampToValueAtTime(42, t + 0.25);
+          subGain.gain.setValueAtTime(0.75, t);
+          subGain.gain.exponentialRampToValueAtTime(0.28, t + 0.35);
+        };
+        trigger808();
+        activeTimers.push(setInterval(trigger808, 480));
+
+        playOsc('triangle', 1200, 0.10);
+        playFilteredNoise('highpass', 8000, 1.0, 0.36);
+      } else if (genre === 'rock_metal') {
+        // Compressed distorted guitar wall (mid + presence 600-5000Hz) + bass guitar
+        const shaper = audioCtx.createWaveShaper();
+        const curve = new Float32Array(256);
+        for (let i = 0; i < 256; i++) {
+          const x = (i * 2) / 256 - 1;
+          curve[i] = Math.tanh(x * 8);
+        }
+        shaper.curve = curve;
+        const bp = audioCtx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 2100;
+        bp.Q.value = 0.6;
+        shaper.connect(bp);
+        bp.connect(synthOut);
+        activeNodes.push(shaper, bp);
+
+        playOsc('sawtooth', 110, 0.25, shaper);
+        playOsc('sawtooth', 880, 0.32, shaper);
+        playOsc('sawtooth', 1650, 0.32, shaper);
+        playOsc('sawtooth', 3100, 0.32, shaper);
+        playOsc('sine', 110, 0.24); // solid bass guitar
+        playFilteredNoise('bandpass', 3800, 1.2, 0.25);
+      } else if (genre === 'cinema_podcast') {
+        // Speech formants 400-1800Hz, minimal sub-bass & minimal treble
+        playOsc('sine', 180, 0.05);
+        playOsc('triangle', 550, 0.18);
+        playOsc('sine', 950, 0.25);
+        playOsc('sine', 1450, 0.22);
+        playOsc('sine', 2100, 0.10);
+      } else if (genre === 'kpop_vpop') {
+        // Clear vocal core (900-2800Hz) + clean pop beat (90Hz) + balanced sparkle
+        playOsc('sine', 92, 0.22);
+        playOsc('triangle', 850, 0.22);
+        playOsc('sine', 1350, 0.24);
+        playOsc('sine', 2200, 0.20);
+        playOsc('sine', 3400, 0.16);
+        playFilteredNoise('bandpass', 5500, 1.5, 0.10);
+      } else if (genre === 'bass_boost') {
+        // Overwhelming low-end 40-150Hz, muted highs
+        playOsc('sine', 45, 0.65);
+        playOsc('sine', 85, 0.55);
+        playOsc('triangle', 125, 0.40);
+        playOsc('sine', 700, 0.04);
+      } else if (genre === 'dip') {
+        // Soft dip (-22dB fade-out valley with faint residual acoustic echo, NOT absolute 0)
+        synthOut.gain.setValueAtTime(0.06, audioCtx.currentTime);
+        playOsc('sine', 320, 0.20);
+        playOsc('sine', 640, 0.12);
+      } else if (genre === 'silence') {
+        synthOut.gain.setValueAtTime(0.0, audioCtx.currentTime);
+      }
+    }
+
+    document.querySelectorAll('[data-play]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        await ensureAudioEngine();
+        if (!classifier.enabled) {
+          classifier.setTabTitle(tabTitleInput.value);
+          classifier.start();
+        }
+        startGenreSynth(btn.dataset.play);
+        log(`Manual synth switched to: ${btn.dataset.play}`);
+      });
+    });
+
+    stopBtn.addEventListener('click', () => {
+      clearSynth();
+      if (classifier) classifier.stop();
+      currentStepVal.textContent = 'Stopped';
+      log('Stopped synth and classifier');
+    });
+
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    async function runFullSuite() {
+      if (isRunningSuite) return;
+      isRunningSuite = true;
+      runSuiteBtn.disabled = true;
+      resultsBody.innerHTML = '';
+      logBox.innerHTML = '';
+      summaryBanner.className = 'summary-banner';
+      summaryBanner.textContent = 'Đang chạy kiểm thử Web Audio thời gian thực trên Chrome...';
+
+      await ensureAudioEngine();
+      classifier.stop();
+      classifier.setTabTitle(tabTitleInput.value);
+      classifier.start();
+
+      // Poll RMS & lock status display
+      const monitorTimer = setInterval(() => {
+        if (!classifier || !analyser) return;
+        const tBuf = new Uint8Array(analyser.frequencyBinCount);
+        analyser.getByteTimeDomainData(tBuf);
+        let sq = 0;
+        for (let i = 0; i < tBuf.length; i++) {
+          const s = (tBuf[i] - 128) / 128;
+          sq += s * s;
+        }
+        const rms = Math.sqrt(sq / tBuf.length);
+        rmsLockVal.textContent = `RMS ${rms.toFixed(3)} | ${classifier.isLocked ? 'LOCKED' : 'SCANNING'}`;
+      }, 150);
+
+      const scenarios = [
+        { name: 'Bài 1: Acoustic & Ballad (Mở đầu tổng hợp)', mode: 'acoustic_ballad', expected: 'acoustic_ballad', durationMs: 2200 },
+        { name: 'Lặn âm #1 (Soft Dip -22dB chuyển bài, không tắt hẳn)', mode: 'dip', expected: null, durationMs: 850 },
+        { name: 'Bài 2: EDM & Vinahouse Remix (Sau lặn âm)', mode: 'edm_remix', expected: 'edm_remix', durationMs: 2200 },
+        { name: 'Lặn âm giả ngắn (200ms trong cùng bài EDM)', mode: 'silence', expected: 'edm_remix', durationMs: 200, checkKeepLock: true },
+        { name: 'Tiếp tục Bài 2: EDM sau lặn âm giả', mode: 'edm_remix', expected: 'edm_remix', durationMs: 1200 },
+        { name: 'Lặn âm #2 (Hard Silence 0.8s chuyển bài)', mode: 'silence', expected: null, durationMs: 800 },
+        { name: 'Bài 3: Drill & 808 Trap (Sau lặn âm)', mode: 'drill', expected: 'drill', durationMs: 2200 },
+        { name: 'Lặn âm #3 (Soft Dip -22dB chuyển bài)', mode: 'dip', expected: null, durationMs: 850 },
+        { name: 'Bài 4: Rock & Heavy Metal (Sau lặn âm)', mode: 'rock_metal', expected: 'rock_metal', durationMs: 2200 },
+        { name: 'Lặn âm #4 (Soft Dip -22dB chuyển bài)', mode: 'dip', expected: null, durationMs: 850 },
+        { name: 'Bài 5: Cinema & Podcast (Sau lặn âm)', mode: 'cinema_podcast', expected: 'cinema_podcast', durationMs: 2200 },
+        { name: 'Lặn âm #5 (Soft Dip -22dB chuyển bài)', mode: 'dip', expected: null, durationMs: 850 },
+        { name: 'Bài 6: K-Pop & V-Pop Vocal (Sau lặn âm)', mode: 'kpop_vpop', expected: 'kpop_vpop', durationMs: 2200 },
+        { name: 'Lặn âm #6 (Soft Dip -22dB chuyển bài)', mode: 'dip', expected: null, durationMs: 850 },
+        { name: 'Bài 7: Super Bass Boosted (Sau lặn âm)', mode: 'bass_boost', expected: 'bass_boost', durationMs: 2200 }
+      ];
+
+      let passCount = 0;
+      let totalChecks = 0;
+
+      for (let idx = 0; idx < scenarios.length; idx++) {
+        const sc = scenarios[idx];
+        currentStepVal.textContent = `${idx + 1}/${scenarios.length}: ${sc.mode}`;
+        log(`STEP ${idx + 1}: ${sc.name}`);
+
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${idx + 1}</td>
+          <td>${sc.name}</td>
+          <td>${sc.expected || '(Dip/Transition)'}</td>
+          <td class="det">...</td>
+          <td class="st"><span class="badge wait">RUNNING</span></td>
+          <td class="note"></td>
+        `;
+        resultsBody.appendChild(tr);
+
+        startGenreSynth(sc.mode);
+        await sleep(sc.durationMs);
+
+        const actual = classifier.currentGenre;
+        const detCell = tr.querySelector('.det');
+        const stCell = tr.querySelector('.st');
+        const noteCell = tr.querySelector('.note');
+        detCell.textContent = actual || 'null';
+
+        if (sc.expected === null) {
+          stCell.innerHTML = `<span class="badge pass">DIP OK</span>`;
+          noteCell.textContent = `inDip=${classifier.inDip ?? 'n/a'}, locked=${classifier.isLocked}`;
+        } else {
+          totalChecks++;
+          const ok = actual === sc.expected && (!sc.checkKeepLock || classifier.isLocked);
+          if (ok) {
+            passCount++;
+            stCell.innerHTML = `<span class="badge pass">PASS</span>`;
+            noteCell.textContent = `locked=${classifier.isLocked}`;
+          } else {
+            stCell.innerHTML = `<span class="badge fail">FAIL</span>`;
+            noteCell.textContent = `Expected ${sc.expected}, got ${actual} (locked=${classifier.isLocked})`;
+          }
+        }
+      }
+
+      clearInterval(monitorTimer);
+      clearSynth();
+      classifier.stop();
+      currentStepVal.textContent = 'Done';
+
+      const allPassed = passCount === totalChecks;
+      summaryBanner.className = `summary-banner ${allPassed ? 'pass' : 'fail'}`;
+      summaryBanner.textContent = `BROWSER TEST RESULT: ${passCount}/${totalChecks} checks PASSED (Popup errors: ${popupErrorCount})`;
+      window.__lastSuiteResult = { passCount, totalChecks, popupErrorCount, allPassed };
+      isRunningSuite = false;
+      runSuiteBtn.disabled = false;
+    }
+
+    runSuiteBtn.addEventListener('click', runFullSuite);
+
+    // Interactive Popup UI smoke test
+    testPopupUiBtn.addEventListener('click', async () => {
+      try {
+        const doc = popupFrame.contentDocument;
+        const win = popupFrame.contentWindow;
+        if (!doc || !win) throw new Error('Iframe not ready');
+
+        // 1. Toggle Curve DSP view mode
+        doc.getElementById('viewModeGraphBtn').click();
+        await sleep(100);
+        const graphVisible = doc.getElementById('dspGraphSection').style.display !== 'none';
+
+        // 2. Broadcast EDM then Rock genre updates to popup and inspect residual effects
+        broadcastToPopup({
+          type: 'AI_GENRE_DETECTED',
+          genre: 'edm_remix',
+          profile: AI_GENRE_PROFILES.edm_remix,
+          confidence: 0.91,
+          metaMatched: false
+        });
+        await sleep(120);
+        const spatialAfterEdm = doc.getElementById('spatialToggle').checked;
+        const bassAfterEdm = doc.getElementById('bassEnhancerToggle').checked;
+
+        broadcastToPopup({
+          type: 'AI_GENRE_DETECTED',
+          genre: 'rock_metal',
+          profile: AI_GENRE_PROFILES.rock_metal,
+          confidence: 0.89,
+          metaMatched: false
+        });
+        await sleep(120);
+        const spatialAfterRock = doc.getElementById('spatialToggle').checked;
+        const bassAfterRock = doc.getElementById('bassEnhancerToggle').checked;
+        const reverbAfterRock = doc.getElementById('reverbToggle').checked;
+
+        // 3. Switch back to Knobs and test A/B compare button
+        doc.getElementById('viewModeKnobsBtn').click();
+        doc.getElementById('abCompareBtn').click();
+        await sleep(100);
+        const abText = doc.querySelector('#abCompareBtn .ab-text').textContent;
+
+        const leakFree = spatialAfterEdm && bassAfterEdm && !spatialAfterRock && !bassAfterRock && !reverbAfterRock;
+        popupUiResult.textContent = `GraphOK=${graphVisible} | EDM(spatial=${spatialAfterEdm},bass=${bassAfterEdm}) -> Rock(spatial=${spatialAfterRock},bass=${bassAfterRock},reverb=${reverbAfterRock}) | AB=${abText} | LeakFree=${leakFree}`;
+        popupUiResult.style.color = (graphVisible && leakFree && popupErrorCount === 0) ? '#22c55e' : '#ef4444';
+        window.__lastPopupTestResult = { graphVisible, spatialAfterEdm, bassAfterEdm, spatialAfterRock, bassAfterRock, reverbAfterRock, leakFree, abText, popupErrorCount };
+      } catch (err) {
+        popupUiResult.textContent = 'Popup UI Test Error: ' + err.message;
+        popupUiResult.style.color = '#ef4444';
+      }
+    });
+  </script>
+</body>
+</html>
