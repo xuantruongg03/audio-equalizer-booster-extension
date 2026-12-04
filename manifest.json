@@ -1,8 +1,8 @@
 {
     "manifest_version": 3,
     "name": "Zyno Audio Equalizer & Booster Pro",
-    "version": "3.1.0",
-    "description": "Studio 10-band equalizer, 800% volume booster, reverb, bass boost, spatial 7D audio, AI Auto-Genre and per-site profiles.",
+    "version": "3.1.1",
+    "description": "Studio 10-band equalizer, reverb, bass boost, spatial 7D audio, AI Auto-Genre and per-site profiles.",
     "author": "Zyno Ecosystem",
     "permissions": ["tabCapture", "offscreen", "storage", "activeTab", "tabs"],
     "host_permissions": [

@@ -402,3 +402,85 @@ test('AI_GENRE_PROFILES effects isolation: switching genres cleanly resets resid
         }
     }
 });
+
+test('Single song stability: dynamic verse/chorus/bridge & 0.5s pause without metadata does NOT jump genres continuously', () => {
+    const { analyser, audioCtx, setSignal } = createMockAudioHarness();
+    const transitions = [];
+    const classifier = new AutoGenreClassifier(analyser, audioCtx, (res) => transitions.push(res.genre));
+    classifier.enabled = true;
+    classifier.setTabTitle('Artist - Midnight Memories (Official Audio) - YouTube');
+
+    // Verse (kpop_vpop vocal + beat)
+    setSignal(ACOUSTIC_FIXTURES.kpop_vpop);
+    runTicks(classifier, 12);
+    assert.equal(classifier.currentGenre, 'kpop_vpop');
+
+    // Dynamic quiet pre-chorus bridge (-11dB, 0.28x RMS) for 1.5s (6 ticks) -> normal dynamic range, NOT an inter-track dip
+    setSignal({ ...ACOUSTIC_FIXTURES.acoustic_ballad, volumeScale: 0.28 });
+    runTicks(classifier, 6);
+    assert.equal(classifier.inDip, false, 'Normal -11dB quiet bridge must not falsely trigger soft dip');
+
+    // 5s EDM-style drop / chorus (20 ticks)
+    setSignal(ACOUSTIC_FIXTURES.edm_remix);
+    runTicks(classifier, 20);
+    assert.equal(classifier.currentGenre, 'kpop_vpop', '5s chorus variation in single song must not jump genre');
+
+    // 0.5s (2-tick) dramatic silence pause before final chorus
+    setSignal({ rms: 0.002, sub: 0, bass: 0, lowMid: 0, mid: 0, presence: 0, treble: 0 });
+    runTicks(classifier, 2);
+
+    // Final chorus with rock/guitar energy (20 ticks)
+    setSignal(ACOUSTIC_FIXTURES.rock_metal);
+    runTicks(classifier, 20);
+    assert.equal(classifier.currentGenre, 'kpop_vpop', '0.5s pause + guitar chorus inside single song must remain stable');
+    assert.deepEqual(transitions, ['kpop_vpop']);
+});
+
+test('Single song with metadata preserves genre after brief 0.75s dramatic pause when same song resumes', () => {
+    const { analyser, audioCtx, setSignal, setSilence } = createMockAudioHarness();
+    const transitions = [];
+    const classifier = new AutoGenreClassifier(analyser, audioCtx, (res) => transitions.push(res.genre));
+    classifier.enabled = true;
+    classifier.setTabTitle('Sơn Tùng M-TP - Chúng Ta Của Hiện Tại - YouTube');
+
+    setSignal(ACOUSTIC_FIXTURES.kpop_vpop);
+    runTicks(classifier, 10);
+    assert.equal(classifier.currentGenre, 'kpop_vpop');
+
+    // 0.75s dramatic silence pause inside the same song
+    setSilence();
+    runTicks(classifier, 3);
+
+    // Song resumes on a slightly bassier pop chorus
+    setSignal({ ...ACOUSTIC_FIXTURES.kpop_vpop, bass: 0.20, mid: 0.24, presence: 0.16 });
+    runTicks(classifier, 24);
+    assert.equal(classifier.currentGenre, 'kpop_vpop');
+    assert.equal(classifier.transitionedViaDip, false, 'Consistent post-pause audio should restore metadata protection');
+    assert.deepEqual(transitions, ['kpop_vpop']);
+});
+
+test('Transient generic player titles and alternating mix challengers do not cause flapping', () => {
+    const { analyser, audioCtx, setSignal } = createMockAudioHarness();
+    const transitions = [];
+    const classifier = new AutoGenreClassifier(analyser, audioCtx, (res) => transitions.push(res.genre));
+    classifier.enabled = true;
+    classifier.setTabTitle('Nonstop DJ Mix 2026 - YouTube');
+
+    setSignal(ACOUSTIC_FIXTURES.acoustic_ballad);
+    runTicks(classifier, 8);
+    assert.equal(classifier.currentGenre, 'acoustic_ballad');
+
+    // Transient player title while buffering/pausing must not unlock active track
+    classifier.setTabTitle('Spotify – Web Player');
+    assert.equal(classifier.isLocked, true);
+    assert.equal(classifier.currentTabTitle, 'Nonstop DJ Mix 2026');
+
+    // Alternating challengers (6 ticks drill, 6 ticks edm_remix, 6 ticks drill) must reset hysteresis on challenger change
+    setSignal(ACOUSTIC_FIXTURES.drill);
+    runTicks(classifier, 6);
+    setSignal(ACOUSTIC_FIXTURES.edm_remix);
+    runTicks(classifier, 6);
+    setSignal(ACOUSTIC_FIXTURES.drill);
+    runTicks(classifier, 6);
+    assert.equal(classifier.currentGenre, 'acoustic_ballad', 'Alternating challengers must not combine hysteresis counts');
+});

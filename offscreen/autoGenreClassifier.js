@@ -43,9 +43,12 @@ export class AutoGenreClassifier {
         this.isLocked = false;
         this.emaScores = {};
         this.fastEmaScores = {};
+        this.smoothedFeatures = null;
         this.samplingTicks = 0;
         this.hysteresisCounter = 0;
+        this.hysteresisCandidate = null;
         this.lockedDurationTicks = 0;
+        this.singleTrackSwitches = 0;
 
         // Audio Dip & Silence Re-detection State ("lặn âm để chuyển bài")
         this.silenceTicks = 0;
@@ -103,9 +106,12 @@ export class AutoGenreClassifier {
         this.isLocked = false;
         this.emaScores = {};
         this.fastEmaScores = {};
+        this.smoothedFeatures = null;
         this.samplingTicks = 0;
         this.hysteresisCounter = 0;
+        this.hysteresisCandidate = null;
         this.lockedDurationTicks = 0;
+        this.singleTrackSwitches = 0;
         this.silenceTicks = 0;
         this.dipTicks = 0;
         this.inDip = false;
@@ -113,10 +119,18 @@ export class AutoGenreClassifier {
         this.dipMinRms = Infinity;
     }
 
+    isGenericPlayerTitle(title) {
+        if (!title) return true;
+        return /^(youtube(?:\s*music)?|spotify(?:\s*[-–—]\s*web\s*player(?:\s*:\s*.*)?)?|soundcloud|zing\s*mp3|nhaccuatui|apple\s*music|tidal)$/i.test(title.trim());
+    }
+
     setTabTitle(title) {
         if (typeof title === 'string' && title.trim()) {
             const cleaned = this.cleanTitle(title);
-            if (cleaned && cleaned !== this.currentTabTitle) {
+            if (!cleaned || (this.currentTabTitle && this.isGenericPlayerTitle(cleaned))) {
+                return;
+            }
+            if (cleaned !== this.currentTabTitle) {
                 this.currentTabTitle = cleaned;
                 this.metaInfo = this.analyzeMetadata(cleaned);
                 this.isMultiGenreMix = this.metaInfo.isMultiGenreMix;
@@ -174,15 +188,16 @@ export class AutoGenreClassifier {
         // =========================================================================
         // SILENCE & AUDIO DIP DETECTION ("Lặn âm để chuyển bài")
         // =========================================================================
-        const isHardSilence = f.rms < 0.008 || f.peakDb <= -88 || f.totalBandEnergy < 0.002;
-        const relativeDipThreshold = Math.max(0.012, this.sustainedRms * 0.34);
+        const isHardSilence = (f.rms < 0.004 && f.totalBandEnergy < 0.002) || f.peakDb <= -88 || f.totalBandEnergy < 0.001;
+        const dipTicksRequired = this.isMultiGenreMix ? 2 : 3;
+        const relativeDipThreshold = Math.max(0.010, this.sustainedRms * 0.16);
         const isSoftDip = !isHardSilence && this.isLocked && this.lockedDurationTicks >= 4 &&
-            this.sustainedRms >= 0.028 && f.rms < relativeDipThreshold;
+            this.sustainedRms >= 0.035 && f.rms < relativeDipThreshold;
 
-        const recoveryThreshold = Math.max(0.022, (this.preDipRms || this.sustainedRms || 0.05) * 0.45);
+        const recoveryThreshold = Math.max(0.025, (this.preDipRms || this.sustainedRms || 0.05) * 0.42);
         const recoveredFromDip = !isHardSilence && (
             f.rms >= recoveryThreshold ||
-            (this.dipMinRms < Infinity && f.rms >= Math.max(0.022, this.dipMinRms * 2.1))
+            (this.dipMinRms < Infinity && f.rms >= Math.max(0.028, this.dipMinRms * 2.5))
         );
 
         if (isHardSilence) {
@@ -193,16 +208,18 @@ export class AutoGenreClassifier {
             }
             this.dipMinRms = Math.min(this.dipMinRms, f.rms);
 
-            if (this.dipTicks >= 2) {
+            if (this.dipTicks >= dipTicksRequired) {
                 this.inDip = true;
-                this.transitionedViaDip = true;
             }
             if (this.silenceTicks >= 6 && this.isLocked) {
                 this.isLocked = false;
                 this.samplingTicks = 0;
                 this.hysteresisCounter = 0;
+                this.hysteresisCandidate = null;
                 this.emaScores = {};
                 this.fastEmaScores = {};
+                this.smoothedFeatures = null;
+                this.transitionedViaDip = true;
             }
             return;
         }
@@ -216,7 +233,7 @@ export class AutoGenreClassifier {
             }
             this.dipMinRms = Math.min(this.dipMinRms, f.rms);
 
-            if (this.dipTicks >= 2) {
+            if (this.dipTicks >= dipTicksRequired) {
                 this.inDip = true;
             }
 
@@ -234,9 +251,11 @@ export class AutoGenreClassifier {
             this.isLocked = false;
             this.samplingTicks = 0;
             this.hysteresisCounter = 0;
+            this.hysteresisCandidate = null;
             this.lockedDurationTicks = 0;
             this.emaScores = {};
             this.fastEmaScores = {};
+            this.smoothedFeatures = null;
             this.transitionedViaDip = true;
             this.sustainedRms = f.rms;
             this.inDip = false;
@@ -250,8 +269,22 @@ export class AutoGenreClassifier {
             }
         }
 
+        // Smooth instantaneous 42.6ms spectral snapshots to prevent single-beat transient spikes
+        const featAlpha = (!this.isLocked || this.isMultiGenreMix) ? 0.55 : 0.25;
+        if (!this.smoothedFeatures) {
+            this.smoothedFeatures = { ...f };
+        } else {
+            const smoothKeys = ['subBass', 'bass', 'lowMid', 'mid', 'presence', 'treble', 'crest', 'centroid'];
+            for (const k of smoothKeys) {
+                this.smoothedFeatures[k] = this.smoothedFeatures[k] * (1 - featAlpha) + f[k] * featAlpha;
+            }
+            this.smoothedFeatures.rms = f.rms;
+            this.smoothedFeatures.peakDb = f.peakDb;
+            this.smoothedFeatures.totalBandEnergy = f.totalBandEnergy;
+        }
+
         // 2. Score based on Audio FFT Acoustic Dynamics
-        const fftScores = this.scoreFft(f);
+        const fftScores = this.scoreFft(this.smoothedFeatures);
 
         // 3. Metadata Context
         const metaScores = this.metaInfo.scores || {};
@@ -260,6 +293,8 @@ export class AutoGenreClassifier {
 
         // 4. Hybrid Fusion with Dual EMA
         const allGenres = Object.keys(AI_GENRE_PROFILES);
+        const slowAlpha = this.isLocked ? 0.15 : 0.28;
+        const fastAlpha = 0.38;
 
         for (const genre of allGenres) {
             const metaS = metaScores[genre] || 0;
@@ -271,19 +306,19 @@ export class AutoGenreClassifier {
                 combined = Math.min(0.95, fftS + tieBreaker);
             } else if (hasMetaMatch) {
                 combined = metaS > 0
-                    ? (0.40 * metaS) + (0.60 * fftS)
-                    : (0.65 * fftS);
+                    ? (0.55 * metaS) + (0.45 * fftS)
+                    : (0.55 * fftS);
             } else {
                 combined = Math.min(0.92, fftS);
             }
 
             this.emaScores[genre] = this.emaScores[genre] === undefined
                 ? combined
-                : (this.emaScores[genre] * 0.72 + combined * 0.28);
+                : (this.emaScores[genre] * (1 - slowAlpha) + combined * slowAlpha);
 
             this.fastEmaScores[genre] = this.fastEmaScores[genre] === undefined
                 ? combined
-                : (this.fastEmaScores[genre] * 0.55 + combined * 0.45);
+                : (this.fastEmaScores[genre] * (1 - fastAlpha) + combined * fastAlpha);
         }
 
         let bestGenre = 'kpop_vpop';
@@ -304,27 +339,57 @@ export class AutoGenreClassifier {
         if (!this.isLocked) {
             this.samplingTicks++;
 
-            const minTicksRequired = acousticOnlyMode ? 3 : (metaMatched ? 2 : 3);
+            const minTicksRequired = acousticOnlyMode ? 3 : (metaMatched ? 3 : 4);
             const canLock = this.samplingTicks >= minTicksRequired || (force && this.samplingTicks >= 2);
+            const minConfidence = this.samplingTicks >= 6 ? 0.22 : 0.30;
 
-            if (canLock && highestConfidence >= 0.22) {
-                const changed = bestGenre !== this.currentGenre;
-                this.currentGenre = bestGenre;
+            if (canLock && highestConfidence >= minConfidence) {
+                // On a single-track video (not a mix), a brief pause/dip inside the same song should
+                // only override metadata when post-dip acoustics strongly contradict the title's genre.
+                let finalGenre = bestGenre;
+                let finalConfidence = highestConfidence;
+                let finalMetaMatched = metaMatched;
+
+                if (!this.isMultiGenreMix && this.transitionedViaDip && hasMetaMatch) {
+                    let metaBestGenre = null;
+                    let metaBestScore = -1;
+                    for (const [g, ms] of Object.entries(metaScores)) {
+                        if (ms > metaBestScore) {
+                            metaBestScore = ms;
+                            metaBestGenre = g;
+                        }
+                    }
+                    if (metaBestGenre) {
+                        const bestAcoustic = fftScores[bestGenre] || 0;
+                        const metaAcoustic = fftScores[metaBestGenre] || 0;
+                        if (bestGenre === metaBestGenre || (bestAcoustic - metaAcoustic) < 0.30 || bestAcoustic < 0.50) {
+                            finalGenre = metaBestGenre;
+                            finalMetaMatched = true;
+                            this.transitionedViaDip = false;
+                            finalConfidence = Math.max(highestConfidence, 0.55 * metaBestScore + 0.45 * metaAcoustic);
+                        }
+                    }
+                }
+
+                const changed = finalGenre !== this.currentGenre;
+                this.currentGenre = finalGenre;
                 this.isLocked = true;
                 this.lockedDurationTicks = 0;
                 this.hysteresisCounter = 0;
-                this.lastMetaMatched = metaMatched;
-                this.lastConfidence = highestConfidence;
+                this.hysteresisCandidate = null;
+                this.singleTrackSwitches = 0;
+                this.lastMetaMatched = finalMetaMatched;
+                this.lastConfidence = finalConfidence;
 
-                const profile = AI_GENRE_PROFILES[bestGenre];
-                console.log(`[AI Auto-EQ] Track Locked on: ${profile.name} (Confidence: ${(highestConfidence * 100).toFixed(0)}%, Meta: ${metaMatched}, MixMode: ${acousticOnlyMode})`);
+                const profile = AI_GENRE_PROFILES[finalGenre];
+                console.log(`[AI Auto-EQ] Track Locked on: ${profile.name} (Confidence: ${(finalConfidence * 100).toFixed(0)}%, Meta: ${finalMetaMatched}, MixMode: ${this.isMultiGenreMix || this.transitionedViaDip})`);
 
                 if (changed && this.enabled && typeof this.onGenreChanged === 'function') {
                     this.onGenreChanged({
-                        genre: bestGenre,
+                        genre: finalGenre,
                         profile,
-                        confidence: highestConfidence,
-                        metaMatched,
+                        confidence: finalConfidence,
+                        metaMatched: finalMetaMatched,
                         isMultiGenreMix: this.isMultiGenreMix
                     });
                 }
@@ -333,40 +398,63 @@ export class AutoGenreClassifier {
         }
 
         // =========================================================================
-        // CASE B: TRACK LOCKED (Stable mode + Continuous mix fallback)
+        // CASE B: TRACK LOCKED (Stable single-track lock + Multi-genre mix switcher)
         // =========================================================================
         this.lockedDurationTicks++;
 
-        let fastBestGenre = this.currentGenre;
-        let fastBestScore = -1;
+        // Single track with metadata anchor stays locked (only title change or real dip unlocks)
+        if (!this.isMultiGenreMix && this.lastMetaMatched && !this.transitionedViaDip) {
+            this.hysteresisCounter = 0;
+            this.hysteresisCandidate = null;
+            return;
+        }
+
+        const scorePool = this.isMultiGenreMix ? this.fastEmaScores : this.emaScores;
+        let candidateGenre = this.currentGenre;
+        let candidateScore = -1;
         for (const genre of allGenres) {
-            const s = this.fastEmaScores[genre] || 0;
-            if (s > fastBestScore) {
-                fastBestScore = s;
-                fastBestGenre = genre;
+            const s = scorePool[genre] || 0;
+            if (s > candidateScore) {
+                candidateScore = s;
+                candidateGenre = genre;
             }
         }
-        const fastCurrentScore = this.fastEmaScores[this.currentGenre] || 0;
-        const fastDiff = fastBestScore - fastCurrentScore;
-        const switchThreshold = acousticOnlyMode ? 0.16 : 0.24;
-        const requiredHysteresis = acousticOnlyMode ? 10 : 14;
+        const currentScore = scorePool[this.currentGenre] || 0;
+        const scoreDiff = candidateScore - currentScore;
 
-        if (fastBestGenre !== this.currentGenre && fastDiff >= switchThreshold) {
-            this.hysteresisCounter++;
+        const switchThreshold = this.isMultiGenreMix
+            ? 0.22
+            : (this.singleTrackSwitches === 0 ? 0.38 : 0.55);
+        const requiredHysteresis = this.isMultiGenreMix
+            ? 10
+            : (this.singleTrackSwitches === 0 ? 48 : 120);
+
+        if (candidateGenre !== this.currentGenre && scoreDiff >= switchThreshold) {
+            if (this.hysteresisCandidate === candidateGenre) {
+                this.hysteresisCounter++;
+            } else {
+                this.hysteresisCandidate = candidateGenre;
+                this.hysteresisCounter = 1;
+            }
+
             if (this.hysteresisCounter >= requiredHysteresis) {
-                console.log(`[AI Auto-EQ] Continuous mix shift detected: ${this.currentGenre} -> ${fastBestGenre}`);
-                this.currentGenre = fastBestGenre;
+                console.log(`[AI Auto-EQ] ${this.isMultiGenreMix ? 'Continuous mix' : 'Long-term'} shift detected: ${this.currentGenre} -> ${candidateGenre}`);
+                this.currentGenre = candidateGenre;
                 this.hysteresisCounter = 0;
+                this.hysteresisCandidate = null;
                 this.lockedDurationTicks = 0;
-                this.lastMetaMatched = !acousticOnlyMode && Boolean(metaScores[fastBestGenre] > 0);
-                this.lastConfidence = fastBestScore;
-                const profile = AI_GENRE_PROFILES[fastBestGenre];
+                if (!this.isMultiGenreMix) {
+                    this.singleTrackSwitches++;
+                }
+                this.lastMetaMatched = !acousticOnlyMode && Boolean(metaScores[candidateGenre] > 0);
+                this.lastConfidence = candidateScore;
+                const profile = AI_GENRE_PROFILES[candidateGenre];
 
                 if (this.enabled && typeof this.onGenreChanged === 'function') {
                     this.onGenreChanged({
-                        genre: fastBestGenre,
+                        genre: candidateGenre,
                         profile,
-                        confidence: fastBestScore,
+                        confidence: candidateScore,
                         metaMatched: this.lastMetaMatched,
                         isMultiGenreMix: this.isMultiGenreMix
                     });
@@ -374,6 +462,9 @@ export class AutoGenreClassifier {
             }
         } else {
             this.hysteresisCounter = Math.max(0, this.hysteresisCounter - 1);
+            if (this.hysteresisCounter === 0) {
+                this.hysteresisCandidate = null;
+            }
         }
     }
 
@@ -540,12 +631,12 @@ export class AutoGenreClassifier {
             0.14 * rampDown(f.lowMid, 0.08, 0.20);
 
         return {
-            cinema_podcast: clamp01(cinema_podcast * (f.subBass > 0.12 ? 0.35 : 1)),
-            bass_boost: clamp01(bass_boost * (highEnd > 0.28 ? 0.35 : 1)),
-            drill: clamp01(drill * (f.subBass < 0.14 ? 0.35 : 1)),
-            edm_remix: clamp01(edm_remix * (f.bass < 0.10 ? 0.40 : 1)),
-            acoustic_ballad: clamp01(acoustic_ballad * (f.subBass > 0.15 ? 0.35 : 1)),
-            rock_metal: clamp01(rock_metal * (f.presence < 0.14 ? 0.40 : 1)),
+            cinema_podcast: clamp01(cinema_podcast * (1 - 0.65 * rampUp(f.subBass, 0.10, 0.16))),
+            bass_boost: clamp01(bass_boost * (1 - 0.65 * rampUp(highEnd, 0.25, 0.33))),
+            drill: clamp01(drill * (0.35 + 0.65 * rampUp(f.subBass, 0.10, 0.18))),
+            edm_remix: clamp01(edm_remix * (0.40 + 0.60 * rampUp(f.bass, 0.08, 0.14))),
+            acoustic_ballad: clamp01(acoustic_ballad * (1 - 0.65 * rampUp(f.subBass, 0.12, 0.18))),
+            rock_metal: clamp01(rock_metal * (0.40 + 0.60 * rampUp(f.presence, 0.11, 0.17))),
             kpop_vpop: clamp01(kpop_vpop)
         };
     }
